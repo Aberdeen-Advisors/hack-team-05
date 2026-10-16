@@ -9,9 +9,11 @@ import {
   CircleDashed,
   ClipboardCheck,
   Clock3,
+  Compass,
   Database,
   FileCheck2,
   Flag,
+  Handshake,
   HeartPulse,
   Layers,
   Link2,
@@ -27,15 +29,20 @@ import { SiteHeader } from "@/components/site-header";
 export const metadata: Metadata = {
   title: "Roadmap · Pursuit",
   description:
-    "Where the Pursuit Accelerator stands today, what lands next, and how each step answers the judges - laid out for leadership.",
+    "What the Pursuit Accelerator does today, what comes next, and how it becomes an Aberdeen production asset.",
 };
 
 /* ────────────────────────────────────────────────────────────────────────────
- * Data. Everything below renders from these three arrays, so updating the
- * roadmap is a content edit, not a layout edit.
+ * Data. Everything below renders from these arrays, so updating the roadmap
+ * is a content edit, not a layout edit.
  * ──────────────────────────────────────────────────────────────────────────── */
 
 type PhaseKey = "now" | "next" | "later";
+
+type IconType = React.ComponentType<{
+  className?: string;
+  strokeWidth?: number;
+}>;
 
 type Phase = {
   key: PhaseKey;
@@ -46,22 +53,18 @@ type Phase = {
   Icon: IconType;
 };
 
-type IconType = React.ComponentType<{
-  className?: string;
-  strokeWidth?: number;
-}>;
-
 type Capability = {
   phase: PhaseKey;
   Icon: IconType;
   title: string;
-  /** One sentence, no jargon: the outcome a partner or pursuit lead gets. */
+  /** One or two plain sentences: what the user gets. */
   outcome: string;
-  /** The judge note or benchmark finding this answers, if any. */
+  /** Who asked for it, if anyone. */
   answers?: string;
 };
 
-type JudgeAsk = {
+type Ask = {
+  source: "Judge" | "Leadership";
   ask: string;
   status: "done" | "next" | "later";
   how: string;
@@ -71,9 +74,9 @@ const PHASES: Phase[] = [
   {
     key: "now",
     label: "Now",
-    title: "Shipped in the final round",
+    title: "Live today",
     meaning:
-      "A pursuit lead can drop in a client request today and leave with an edited, on-brand Word draft and deck in under an hour.",
+      "Upload a client request and get an edited, on-brand Word draft and deck in under an hour.",
     Icon: CheckCircle2,
   },
   {
@@ -81,103 +84,111 @@ const PHASES: Phase[] = [
     label: "Next",
     title: "Pilot with a live pursuit team",
     meaning:
-      "Point the tool at Aberdeen's curated evidence, add a reviewer's quality gate, and let a whole team work one pursuit together.",
+      "Add a strategy check at intake, point the tool at Aberdeen's own evidence and partner history, add a reviewer's quality check, and let a team work one pursuit together.",
     Icon: CircleDashed,
   },
   {
     key: "later",
-    label: "Later",
-    title: "An Aberdeen Labs asset",
+    label: "Future releases",
+    title: "An Aberdeen production asset",
     meaning:
-      "Run it inside Aberdeen's own tenant, measure its effect on the pipeline, and keep the evidence base healthy over time.",
+      "Run it inside Aberdeen's own systems, measure its effect on the pipeline, and keep the evidence library current.",
     Icon: Rocket,
   },
 ];
 
 const CAPABILITIES: Capability[] = [
-  // ── Now (ordered by impact for the reader, most impactful first) ─────────
+  // ── Now (most impactful first) ───────────────────────────────────────────
   {
     phase: "now",
     Icon: PenLine,
     title: "Edit before export",
     outcome:
-      "Every section is editable on screen and saves as you go. The Word and deck exports use what you approved, not the raw draft.",
-    answers: "Judge: edit and refine responses in the tool before exporting",
+      "Edit any section on screen. Changes save automatically, and the Word and deck exports use what you approved.",
+    answers: "Judge: edit and refine before exporting",
   },
   {
     phase: "now",
     Icon: BookOpenCheck,
     title: "Aberdeen's playbook in every step",
     outcome:
-      "Win themes, credentials, and solution shape follow the Client Response Playbook, so drafts read like Aberdeen wrote them, not a generic vendor.",
-    answers: "Judge: win themes felt generic across RFPs",
+      "Win themes, credentials, and the solution follow Aberdeen's Client Response Playbook, so drafts sound like Aberdeen, not a generic vendor.",
+    answers: "Judge: win themes felt generic",
   },
   {
     phase: "now",
     Icon: Link2,
-    title: "Sources you can open",
+    title: "Sources behind every claim",
     outcome:
-      "Each tab lists the Aberdeen documents it drew on with a link to the file, so a reviewer can check the precedent behind any claim.",
-    answers: "Judge: link directly to the underlying decks",
+      "Each tab lists the Aberdeen documents it used. Once the library is synced from SharePoint, each source links to the file. Today they show as anonymized labels.",
+    answers: "Judge: link to the underlying decks",
   },
   {
     phase: "now",
     Icon: ClipboardCheck,
     title: "Eight kinds of request, not just RFPs",
     outcome:
-      "RFP, RFI, RFQ, questionnaire, SOW, change order, capability request, or discussion document: the tool recognises which one arrived and shapes the response to fit.",
+      "RFP, RFI, RFQ, questionnaire, SOW, change order, capability request, or discussion paper: the tool recognises which one arrived and shapes the response to match.",
   },
   {
     phase: "now",
     Icon: Flag,
     title: "Flags, never guesses",
     outcome:
-      "Where only a person can supply a fact, such as rates or named staff, the draft shows a flag with an owner instead of inventing an answer.",
+      "If only a person can supply a fact, such as rates or named staff, the draft flags it with an owner instead of making it up.",
   },
   {
     phase: "now",
     Icon: Zap,
     title: "Faster and about half the cost",
     outcome:
-      "Shared context and leaner hand-offs between steps roughly halve the cost of a full run and keep it inside the hosting time limit.",
-    answers: "Judge: some generated components took a long time",
+      "A full run now costs about half what it did and finishes within the hosting time limit.",
+    answers: "Judge: some steps took a long time",
   },
   {
     phase: "now",
     Icon: FileCheck2,
-    title: "Exports built on the proposal spine",
+    title: "Exports follow the proposal structure",
     outcome:
-      "The Word document follows Aberdeen's twelve-section proposal structure, read from the method itself, so a change to the method changes the document.",
+      "The Word document follows Aberdeen's standard twelve-section proposal. Change the standard and the document follows.",
   },
   {
     phase: "now",
     Icon: RefreshCw,
     title: "Runs that survive the browser",
     outcome:
-      "Close the tab, refresh, or share the link mid-run and the work picks up where it left off. A second viewer never restarts it.",
+      "Close the tab or refresh mid-run and the work picks up where it left off. Opening the link twice never restarts it.",
   },
   {
     phase: "now",
     Icon: Layers,
-    title: "One tool, two teams' best work",
+    title: "One tool, two teams",
     outcome:
-      "Team 5's live workspace and exports now run Team 3's pursuit method, so the experience and the discipline ship together.",
+      "Team 5's workspace and exports now run Team 3's method, so the experience and the discipline ship together.",
   },
   // ── Next ─────────────────────────────────────────────────────────────────
   {
     phase: "next",
-    Icon: Database,
-    title: "Curated evidence in production",
+    Icon: Compass,
+    title: "A strategy check before you pursue",
     outcome:
-      "Retrieval already reads whatever library it is pointed at. The live index still holds the original general Armory, and switching it to Team 3's curated pursuit corpus is the next operational step.",
-    answers: "Benchmark: the ceiling of every output is the corpus, not the model",
+      "Before drafting starts, the tool checks the opportunity against Aberdeen's strategy: ideal client profile, financial goals, and the target industries of private equity, technology, healthcare, retail, CPG, and telecom. Anything outside them is flagged, so a newer BD user can decide before investing a week. Each pursuit is marked ICP-aligned or opportunistic to keep the mix near 70/30.",
+    answers: "Leadership: a guardrail for opportunity pursuit",
+  },
+  {
+    phase: "next",
+    Icon: Database,
+    title: "Aberdeen's evidence and partner library",
+    outcome:
+      "Switch the live library from the original general Armory to the curated pursuit corpus, and add a central record of teaming partners that have served clients alongside Aberdeen, replacing history now scattered across partner folders.",
+    answers: "Leadership: a teaming-partner library",
   },
   {
     phase: "next",
     Icon: ShieldCheck,
-    title: "A reviewer's quality gate",
+    title: "A reviewer's quality check",
     outcome:
-      "A sixth step reads the draft like a proposal reviewer: coverage against every requirement, voice slips, and unsupported claims, ending in a ready or not-ready verdict with a fix list.",
+      "A final step reads the draft like a proposal reviewer: every requirement covered, voice slips, and unsupported claims. It returns ready or not ready, with a fix list.",
     answers: "Benchmark: coverage and specificity are where drafts lose points",
   },
   {
@@ -185,14 +196,14 @@ const CAPABILITIES: Capability[] = [
     Icon: Users,
     title: "Built for the whole pursuit team",
     outcome:
-      "A library of pursuits, an open-items checklist with owners built from the flags, a reviewer hand-off, and the ability to re-run one step after an edit upstream.",
+      "A library of pursuits, an open-items checklist with owners, a reviewer hand-off, and the ability to re-run one step after an edit.",
     answers: "Judge: pursuits are a team sport",
   },
-  // ── Later ────────────────────────────────────────────────────────────────
+  // ── Future releases ──────────────────────────────────────────────────────
   {
     phase: "later",
     Icon: Building2,
-    title: "Inside Aberdeen's tenant",
+    title: "Inside Aberdeen's own systems",
     outcome:
       "Move from public hosting into Aberdeen's Azure tenant behind single sign-on, reading SharePoint under each user's own permissions.",
     answers: "Judge: SharePoint integration, permission and security controls",
@@ -202,54 +213,81 @@ const CAPABILITIES: Capability[] = [
     Icon: BarChart3,
     title: "Pipeline numbers, not hours saved",
     outcome:
-      "Each pursuit scored against Aberdeen's target client mix, with time from receipt to submission, so leadership sees capacity and speed to close.",
+      "Time from request to submission, and how the pursued mix tracks against the 70/30 target.",
+  },
+  {
+    phase: "later",
+    Icon: Handshake,
+    title: "Partner recommendations",
+    outcome:
+      "Using the partner library, suggest partners and contacts for an adjacent need such as cybersecurity testing, or pass an opportunity to the right firm when Aberdeen isn't the fit. Being assessed with the AI Center of Excellence.",
+    answers: "Leadership: grow the network and support partnership-led work",
   },
   {
     phase: "later",
     Icon: HeartPulse,
-    title: "A healthy evidence base",
+    title: "A healthy evidence library",
     outcome:
-      "A curation view showing verified versus unverified credentials, stale entries, and sign-off owners, so the library improves with every pursuit.",
-    answers: "Judge: who curates the corpus, at what cadence, governed how",
+      "A view of verified versus unverified credentials, stale entries, and sign-off owners, so the library improves with every pursuit.",
+    answers: "Judge: who curates the corpus and how",
   },
 ];
 
-/** Every substantive judge ask across both teams' scorecards, and where it stands. */
-const JUDGE_ASKS: JudgeAsk[] = [
+/** Every ask from the judges' scorecards and from leadership since, and where each stands. */
+const ASKS: Ask[] = [
   {
+    source: "Judge",
     ask: "Win themes felt generic across RFPs",
     status: "done",
-    how: "Playbook rules now shape every theme around the client's own words.",
+    how: "Every theme is now built around the client's own words.",
   },
   {
-    ask: "Link directly to the underlying decks",
-    status: "done",
-    how: "Sources strip on every tab, linked to the file.",
-  },
-  {
+    source: "Judge",
     ask: "Edit and refine before exporting to Word or PowerPoint",
     status: "done",
-    how: "Inline editing on every tab; exports use the edited copy.",
+    how: "Edit on every tab; exports use the edited copy.",
   },
   {
-    ask: "Some components took a long time",
+    source: "Judge",
+    ask: "Some steps took a long time",
     status: "done",
-    how: "Leaner hand-offs and shared context; runs resume instead of restarting.",
+    how: "Runs are faster, cheaper, and resume instead of restarting.",
   },
   {
+    source: "Judge",
+    ask: "Link directly to the underlying decks",
+    status: "next",
+    how: "Sources are listed today; links switch on once the library is synced from SharePoint.",
+  },
+  {
+    source: "Leadership",
+    ask: "A strategy check before pursuing an opportunity",
+    status: "next",
+    how: "Intake check against ideal client profile, target industries, and the 70/30 mix.",
+  },
+  {
+    source: "Leadership",
+    ask: "A library of teaming partners, with recommendations later",
+    status: "next",
+    how: "The library lands with the curated corpus; recommendations are being assessed.",
+  },
+  {
+    source: "Judge",
     ask: "Pursuits are a team sport",
     status: "next",
-    how: "Shared library, owner checklist, reviewer hand-off.",
+    how: "Shared pursuits, owner checklist, reviewer hand-off.",
   },
   {
+    source: "Judge",
     ask: "Who curates the corpus, and how is it governed",
     status: "next",
-    how: "Curated corpus goes live next; the curation view follows.",
+    how: "Curated corpus goes live next; the health view follows.",
   },
   {
+    source: "Judge",
     ask: "SharePoint integration, permission and security controls",
     status: "later",
-    how: "Tenant deployment behind single sign-on.",
+    how: "Deployment inside Aberdeen's tenant behind single sign-on.",
   },
 ];
 
@@ -263,7 +301,6 @@ export default function RoadmapPage() {
     next: CAPABILITIES.filter((c) => c.phase === "next").length,
     later: CAPABILITIES.filter((c) => c.phase === "later").length,
   };
-  const asksDone = JUDGE_ASKS.filter((a) => a.status === "done").length;
 
   return (
     <div className="flex min-h-screen flex-col">
@@ -277,25 +314,21 @@ export default function RoadmapPage() {
             Roadmap
           </span>
           <h1 className="mt-4 max-w-3xl text-3xl font-bold tracking-tight text-white sm:text-4xl">
-            Where the Pursuit Accelerator stands, and where it goes next
+            Where the Pursuit Accelerator stands, and what comes next
           </h1>
           <p className="mt-4 max-w-2xl text-sm font-light leading-relaxed text-white/75 sm:text-base">
             Two hackathon teams built the same idea from different ends: one
-            the experience, one the method. The combined build ships both.
-            Below is what a pursuit lead can use today, what a pilot team gets
-            next, and what turns it into a lasting Aberdeen Labs asset.
+            the experience, one the method. The combined tool ships both. Here
+            is what works today, what a pilot team gets next, and what makes it
+            an Aberdeen production asset.
           </p>
 
           {/* Stat tiles */}
           <div className="mt-8 grid grid-cols-2 gap-3 sm:grid-cols-4">
             <StatTile value={counts.now} label="capabilities live today" tone="jade" />
             <StatTile value={counts.next} label="landing in the pilot" tone="gold" />
-            <StatTile value={counts.later} label="on the Labs path" tone="verdigris" />
-            <StatTile
-              value={`${asksDone}/${JUDGE_ASKS.length}`}
-              label="judge asks already answered"
-              tone="white"
-            />
+            <StatTile value={counts.later} label="on the path to production" tone="verdigris" />
+            <StatTile value={0} label="invented credentials in benchmark runs" tone="white" />
           </div>
         </div>
       </section>
@@ -303,7 +336,7 @@ export default function RoadmapPage() {
       <main className="mx-auto w-full max-w-6xl flex-1 px-6 pb-20">
         {/* ─── JOURNEY TRACK ─────────────────────────────────────────── */}
         <section className="mt-12">
-          <SectionLabel>The journey in three moves</SectionLabel>
+          <SectionLabel>Three steps</SectionLabel>
           <ol className="relative mt-6 grid gap-6 md:grid-cols-3">
             {/* connector line, desktop only */}
             <div
@@ -340,23 +373,33 @@ export default function RoadmapPage() {
           );
         })}
 
-        {/* ─── JUDGE ASKS ────────────────────────────────────────────── */}
+        {/* ─── ASKS ──────────────────────────────────────────────────── */}
         <section className="mt-16">
-          <SectionLabel>What the judges asked for, and where each stands</SectionLabel>
+          <SectionLabel>What we were asked for, and where each stands</SectionLabel>
           <p className="mt-2 max-w-2xl text-sm font-light leading-relaxed text-onyx/70">
-            Every ask from both teams&apos; scorecards. The roadmap is the gap
-            list, prioritized.
+            Every ask from the hackathon judges and from leadership since.
           </p>
           <div className="mt-5 overflow-hidden rounded-xl border border-border/60">
             <ul className="divide-y divide-border/60">
-              {JUDGE_ASKS.map((a) => (
+              {ASKS.map((a) => (
                 <li
                   key={a.ask}
                   className="grid gap-2 bg-background px-4 py-3 sm:grid-cols-[minmax(0,1.2fr)_auto_minmax(0,1.4fr)] sm:items-center sm:gap-4 sm:px-5"
                 >
-                  <p className="text-sm font-medium text-aberdeen-blue">
-                    &ldquo;{a.ask}&rdquo;
-                  </p>
+                  <div className="flex flex-col gap-1">
+                    <span
+                      className={`w-fit rounded px-1.5 py-px text-[9px] font-semibold uppercase tracking-[0.12em] ${
+                        a.source === "Leadership"
+                          ? "bg-aberdeen-blue/10 text-aberdeen-blue"
+                          : "bg-onyx/[0.06] text-onyx/60"
+                      }`}
+                    >
+                      {a.source}
+                    </span>
+                    <p className="text-sm font-medium text-aberdeen-blue">
+                      &ldquo;{a.ask}&rdquo;
+                    </p>
+                  </div>
                   <StatusChip status={a.status} />
                   <p className="text-sm font-light leading-relaxed text-onyx/75">
                     {a.how}
@@ -374,7 +417,7 @@ export default function RoadmapPage() {
               See it on a real request
             </h2>
             <p className="mt-1 max-w-xl text-sm font-light leading-relaxed text-onyx/70">
-              Drop in an RFP, RFI, or SOW and watch the five steps run. Nothing
+              Upload an RFP, RFI, or SOW and watch the five steps run. Nothing
               here is a mock-up.
             </p>
           </div>
@@ -411,7 +454,7 @@ const TONE = {
     disk: "bg-jade text-white",
     chip: "bg-jade/10 text-jade",
     bar: "bg-jade",
-    label: "Shipped",
+    label: "Live",
   },
   next: {
     ring: "border-gold/60",
@@ -425,7 +468,7 @@ const TONE = {
     disk: "bg-verdigris text-white",
     chip: "bg-verdigris/15 text-verdigris",
     bar: "bg-verdigris",
-    label: "Later",
+    label: "Future",
   },
 } as const;
 
@@ -532,11 +575,11 @@ function CapabilityCard({ item }: { item: Capability }) {
   );
 }
 
-function StatusChip({ status }: { status: JudgeAsk["status"] }) {
+function StatusChip({ status }: { status: Ask["status"] }) {
   const map = {
     done: { cls: "bg-jade/10 text-jade", Icon: CheckCircle2, label: "Done" },
     next: { cls: "bg-gold/20 text-onyx", Icon: CircleDashed, label: "Next" },
-    later: { cls: "bg-verdigris/15 text-verdigris", Icon: Clock3, label: "Later" },
+    later: { cls: "bg-verdigris/15 text-verdigris", Icon: Clock3, label: "Future" },
   } as const;
   const m = map[status];
   return (
