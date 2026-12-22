@@ -1,3 +1,4 @@
+import { currentPilot } from "@/lib/auth/server";
 import { NextResponse } from "next/server";
 import { syncArmory } from "@/lib/armory/sync";
 
@@ -10,6 +11,9 @@ export const dynamic = "force-dynamic";
  * and (stretch) a Vercel Cron trigger.
  */
 export async function POST() {
+  const pilot = await currentPilot();
+  if (!pilot) return Response.json({ error: "Sign in required" }, { status: 401 });
+  if (!pilot.admin) return Response.json({ error: "Admin required" }, { status: 403 });
   try {
     const result = await syncArmory({ kind: "sharepoint" });
     return NextResponse.json({ ok: true, ...result });
@@ -20,9 +24,4 @@ export async function POST() {
       { status: 500 },
     );
   }
-}
-
-export async function GET() {
-  // Allow GET for easy cron / browser trigger.
-  return POST();
 }

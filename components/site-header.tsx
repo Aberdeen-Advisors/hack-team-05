@@ -54,6 +54,7 @@ export function SiteHeader() {
             New pursuit →
           </Link>
         </nav>
+        <Link prefetch={false} className="text-sm font-medium text-aberdeen-blue" href="/api/auth/signout">Sign out</Link>
       </div>
     </header>
   );

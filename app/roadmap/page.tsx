@@ -1,3 +1,4 @@
+import { requirePilot } from "@/lib/auth/server";
 import type { Metadata } from "next";
 import Link from "next/link";
 import {
@@ -295,7 +296,10 @@ const ASKS: Ask[] = [
  * Page
  * ──────────────────────────────────────────────────────────────────────────── */
 
-export default function RoadmapPage() {
+export const dynamic = 'force-dynamic';
+
+export default async function RoadmapPage() {
+  await requirePilot();
   const counts = {
     now: CAPABILITIES.filter((c) => c.phase === "now").length,
     next: CAPABILITIES.filter((c) => c.phase === "next").length,

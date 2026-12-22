@@ -1,3 +1,4 @@
+import { currentPilot } from "@/lib/auth/server";
 import { NextResponse } from "next/server";
 import { buildDeck } from "@/lib/export/pptx";
 import { anonymizeResults } from "@/lib/anonymize";
@@ -7,6 +8,8 @@ export const maxDuration = 60;
 export const dynamic = "force-dynamic";
 
 export async function POST(req: Request) {
+  const pilot = await currentPilot();
+  if (!pilot) return Response.json({ error: "Sign in required" }, { status: 401 });
   try {
     const body = await req.json();
     const results = anonymizeResults(body.results, {

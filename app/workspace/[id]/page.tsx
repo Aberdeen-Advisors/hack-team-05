@@ -1,3 +1,4 @@
+import { requirePilot } from "@/lib/auth/server";
 import { SiteHeader } from "@/components/site-header";
 import { Workspace } from "@/components/workspace";
 import { loadPursuit } from "@/lib/pursuit/store";
@@ -10,8 +11,9 @@ export default async function WorkspacePage({
 }: {
   params: Promise<{ id: string }>;
 }) {
+  const pilot = await requirePilot();
   const { id } = await params;
-  const pursuit = await loadPursuit(id);
+  const pursuit = await loadPursuit(id, pilot.owner);
   if (!pursuit) notFound();
 
   return (
