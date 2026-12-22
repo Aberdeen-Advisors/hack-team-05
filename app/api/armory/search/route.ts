@@ -1,3 +1,4 @@
+import { currentPilot } from "@/lib/auth/server";
 import { NextResponse } from "next/server";
 import { retrieve } from "@/lib/armory/retrieve";
 import type { DocType } from "@/lib/armory/types";
@@ -7,6 +8,9 @@ export const dynamic = "force-dynamic";
 
 /** GET /api/armory/search?q=…&k=6&docType=case-study */
 export async function GET(req: Request) {
+  const pilot = await currentPilot();
+  if (!pilot) return Response.json({ error: "Sign in required" }, { status: 401 });
+  if (!pilot.admin) return Response.json({ error: "Admin required" }, { status: 403 });
   const { searchParams } = new URL(req.url);
   const q = searchParams.get("q");
   const k = Number(searchParams.get("k") ?? 6);

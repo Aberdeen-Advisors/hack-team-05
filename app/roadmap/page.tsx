@@ -1,3 +1,4 @@
+import { requirePilot } from "@/lib/auth/server";
 import type { Metadata } from "next";
 import Link from "next/link";
 import {
@@ -295,7 +296,10 @@ const ASKS: Ask[] = [
  * Page
  * ──────────────────────────────────────────────────────────────────────────── */
 
-export default function RoadmapPage() {
+export const dynamic = 'force-dynamic';
+
+export default async function RoadmapPage() {
+  const pilot = await requirePilot();
   const counts = {
     now: CAPABILITIES.filter((c) => c.phase === "now").length,
     next: CAPABILITIES.filter((c) => c.phase === "next").length,
@@ -304,7 +308,7 @@ export default function RoadmapPage() {
 
   return (
     <div className="flex min-h-screen flex-col">
-      <SiteHeader />
+      <SiteHeader name={pilot.displayName} />
 
       {/* ─── HERO ─────────────────────────────────────────────────────── */}
       <section className="relative overflow-hidden bg-aberdeen-blue">

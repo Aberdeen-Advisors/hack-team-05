@@ -262,6 +262,10 @@ Organizers / coaches: Liv DeSantis, Kyle Kramer.
 
 ## Getting it running (technical)
 
+### Microsoft sign-in
+
+Follow the [Entra setup and pilot checklist](docs/microsoft-sign-in.md) before deployment. Missing configuration blocks access. Test the local production build with "node scripts/check-auth.mjs".
+
 ### Choosing the pursuit model
 
 Set the server-only variable `PURSUIT_MODEL` in the intended Vercel environment and redeploy, or edit `.env.local` and restart the development server. Leave it unset or blank for `anthropic/claude-sonnet-5`. To benchmark in Preview, set `PURSUIT_MODEL=anthropic/claude-sonnet-5.6`. Remove the override and redeploy to roll back.

@@ -1,3 +1,4 @@
+import { owns } from "@/lib/auth/policy";
 import { Index } from "@upstash/vector";
 import type { ParsedRfp } from "@/lib/rfp/parse";
 
@@ -88,7 +89,7 @@ const engineResultId = (id: string, engine: string) =>
 
 // ── Pursuit records ────────────────────────────────────────────────
 
-export async function savePursuit(record: PursuitRecord): Promise<void> {
+export async function savePursuit(record: PursuitRecord, ownerId: string): Promise<void> {
   const index = getIndex();
   await withUpstashRetry(
     () =>
@@ -96,14 +97,14 @@ export async function savePursuit(record: PursuitRecord): Promise<void> {
         {
           id: pursuitId(record.id),
           vector: sentinel(PURSUIT_SENTINEL),
-          metadata: { pursuit: JSON.stringify(record) },
+          metadata: { pursuit: JSON.stringify({ ...record, ownerId }) },
         },
       ]),
     "savePursuit",
   );
 }
 
-export async function loadPursuit(id: string): Promise<PursuitRecord | null> {
+export async function loadPursuit(id: string, owner: string): Promise<PursuitRecord | null> {
   try {
     const index = getIndex();
     const recs = await index.fetch([pursuitId(id)], { includeMetadata: true });
@@ -111,24 +112,18 @@ export async function loadPursuit(id: string): Promise<PursuitRecord | null> {
     if (!first?.metadata) return null;
     const raw = (first.metadata as Record<string, unknown>).pursuit;
     if (typeof raw !== "string") return null;
-    return JSON.parse(raw) as PursuitRecord;
+    const record = JSON.parse(raw) as PursuitRecord & { ownerId?: string };
+    if (!owns(record, owner) || record.id !== id) return null;
+    delete record.ownerId;
+    return record;
   } catch (err) {
     console.error("[pursuit.load] failed", err);
     return null;
   }
 }
 
-export function newPursuitId(opportunityName?: string): string {
-  // Readable, shareable workspace URLs: slug of the opportunity name plus a
-  // short random suffix for uniqueness, e.g. "hanger-ai-readiness-k4qz".
-  const slug = (opportunityName ?? "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 40)
-    .replace(/-+$/g, "");
-  const suffix = Math.random().toString(36).slice(2, 6);
-  return slug ? `${slug}-${suffix}` : `pursuit-${suffix}`;
+export function newPursuitId(): string {
+  return crypto.randomUUID();
 }
 
 // ── Cached engine results ──────────────────────────────────────────

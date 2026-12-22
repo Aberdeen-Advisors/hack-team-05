@@ -1,3 +1,4 @@
+import { currentPilot } from "@/lib/auth/server";
 import { NextResponse } from "next/server";
 import { parseRfp } from "@/lib/rfp/parse";
 import {
@@ -17,6 +18,8 @@ export const dynamic = "force-dynamic";
  * The workspace page then opens an SSE stream at /api/analyze/[id]/stream to run the 5 engines.
  */
 export async function POST(req: Request) {
+  const pilot = await currentPilot();
+  if (!pilot) return Response.json({ error: "Sign in required" }, { status: 401 });
   try {
     const form = await req.formData();
     const file = form.get("file");
@@ -33,13 +36,13 @@ export async function POST(req: Request) {
     const rfp = await parseRfp(buffer, file.name);
 
     const record: PursuitRecord = {
-      id: newPursuitId(opportunityName),
+      id: newPursuitId(),
       createdAt: new Date().toISOString(),
       opportunityName,
       clientName,
       rfp,
     };
-    await savePursuit(record);
+    await savePursuit(record, pilot.owner);
 
     return NextResponse.json({
       pursuitId: record.id,

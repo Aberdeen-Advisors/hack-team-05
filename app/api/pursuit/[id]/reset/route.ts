@@ -1,3 +1,4 @@
+import { currentPilot } from "@/lib/auth/server";
 import { NextResponse } from "next/server";
 import { Index } from "@upstash/vector";
 import { loadPursuit } from "@/lib/pursuit/store";
@@ -20,9 +21,11 @@ export async function POST(
   req: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
+  const pilot = await currentPilot();
+  if (!pilot) return Response.json({ error: "Sign in required" }, { status: 401 });
   const { id } = await params;
 
-  const pursuit = await loadPursuit(id);
+  const pursuit = await loadPursuit(id, pilot.owner);
   if (!pursuit) {
     return NextResponse.json({ error: "pursuit not found" }, { status: 404 });
   }

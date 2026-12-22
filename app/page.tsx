@@ -1,3 +1,4 @@
+import { requirePilot } from "@/lib/auth/server";
 import {
   ArrowRight,
   Compass,
@@ -43,10 +44,13 @@ const GUARDRAILS = [
   },
 ];
 
-export default function Home() {
+export const dynamic = 'force-dynamic';
+
+export default async function Home() {
+  const pilot = await requirePilot();
   return (
     <div className="flex min-h-screen flex-col bg-background">
-      <SiteHeader />
+      <SiteHeader name={pilot.displayName} />
 
       {/* ─── HERO ─────────────────────────────────────────────────────── */}
       <section className="relative overflow-hidden bg-aberdeen-blue">
