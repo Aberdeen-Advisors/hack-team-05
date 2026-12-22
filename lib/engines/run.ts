@@ -32,6 +32,7 @@ import {
   type ProposalDraft,
 } from "./schemas";
 
+import { CONTEXT_LIMIT } from "./metrics";
 import { pursuitModel } from "./model";
 
 export type EngineName =
@@ -258,7 +259,7 @@ function rfpBlock(rfp: ParsedRfp, opportunityName?: string, clientName?: string)
     `JURISDICTION GUESS: ${rfp.jurisdiction}`,
     "",
     "CLIENT REQUEST TEXT (may be an RFP, RFI, RFQ, questionnaire, SOW, or informal request; may be truncated):",
-    truncateForContext(rfp, 70_000),
+    truncateForContext(rfp, CONTEXT_LIMIT),
   ].join("\n");
 }
 

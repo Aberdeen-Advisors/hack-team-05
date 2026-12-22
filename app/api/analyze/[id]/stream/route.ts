@@ -77,7 +77,7 @@ export async function GET(
     async start(controller) {
       const send = (event: EngineEvent | { type: "run.error"; error: string }) => {
         const chunk = `data: ${JSON.stringify(event)}\n\n`;
-        controller.enqueue(encoder.encode(chunk));
+        if (controller.desiredSize !== null) controller.enqueue(encoder.encode(chunk));
       };
 
       const heartbeat = setInterval(() => {
@@ -105,11 +105,12 @@ export async function GET(
             send({ type: "engine.start", engine });
             send({ type: "engine.done", engine, result: r });
             const src = cached.sources?.[engine];
-            if (src) {
+            if (src || cached.stats?.[engine]) {
               send({
                 type: "engine.sources",
                 engine,
-                sources: src as EngineSource[],
+                sources: (src ?? []) as EngineSource[],
+                stats: cached.stats?.[engine],
               });
             }
           } else {
@@ -150,11 +151,12 @@ export async function GET(
                 send({ type: "engine.start", engine });
                 send({ type: "engine.done", engine, result: r });
                 const src = latest.sources?.[engine];
-                if (src) {
+                if (src || latest.stats?.[engine]) {
                   send({
                     type: "engine.sources",
                     engine,
-                    sources: src as EngineSource[],
+                    sources: (src ?? []) as EngineSource[],
+                    stats: latest.stats?.[engine],
                   });
                 }
               }
@@ -173,22 +175,11 @@ export async function GET(
         } else {
           await runWithLease(id, pursuit, cached, send);
         }
-      } catch (err) {
-        send({
-          type: "run.error",
-          error: err instanceof Error ? err.message : String(err),
-        });
-        // This invocation is done with the run. Release the lease so the
-        // next connection resumes from cache immediately instead of polling
-        // for up to LEASE_MS waiting for a dead owner.
-        try {
-          await saveLease(id, 0);
-        } catch (leaseErr) {
-          console.error("[stream] lease release failed", leaseErr);
-        }
+      } catch {
+        send({ type: "run.error", error: "Analysis stopped. Retry to resume from saved stages." });
       } finally {
         clearInterval(heartbeat);
-        controller.close();
+        if (controller.desiredSize !== null) controller.close();
       }
     },
   });
@@ -237,9 +228,9 @@ async function runWithLease(
         `saveEngineResult:${event.engine}`,
       ).catch((err) => console.error("[stream] cache write failed", err));
     }
-    if (event.type === "engine.sources") {
+    if (event.type === "engine.sources" || event.type === "engine.error") {
       withTimeout(
-        saveEngineSources(id, event.engine, event.sources),
+        saveEngineSources(id, event.engine, event.type === "engine.sources" ? event.sources : [], event.stats),
         CACHE_WRITE_TIMEOUT_MS,
         `saveEngineSources:${event.engine}`,
       ).catch((err) =>
@@ -252,7 +243,7 @@ async function runWithLease(
       // leave the stream open past the function cap.
       try {
         await withTimeout(markRunDone(id), CACHE_WRITE_TIMEOUT_MS, "markRunDone");
-        await withTimeout(saveLease(id, 0), CACHE_WRITE_TIMEOUT_MS, "clearLease");
+
       } catch (err) {
         console.error("[stream] cache mark run.done failed", err);
       }
@@ -268,5 +259,11 @@ async function runWithLease(
     create: cached.create,
   } as Parameters<typeof orchestrate>[2];
 
-  await orchestrate(pursuit, persistingSend, resume);
+  try {
+    await orchestrate(pursuit, persistingSend, resume);
+  } finally {
+    // Only the invocation that acquired the lease may release it.
+    await withTimeout(saveLease(id, 0), CACHE_WRITE_TIMEOUT_MS, "clearLease")
+      .catch(() => console.warn("[stream] lease release timed out"));
+  }
 }

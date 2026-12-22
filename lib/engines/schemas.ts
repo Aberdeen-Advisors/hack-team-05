@@ -175,7 +175,7 @@ export const evidenceMapSchema = z.object({
   matches: z
     .array(
       z.object({
-        rank: z.number().int().describe("1-based rank; 1 is the closest analog."),
+        rank: z.number().int().min(1).describe("1-based rank; 1 is the closest analog."),
         docName: z.string().describe("Name of the Armory doc / case study."),
         docTag: z.string().describe("The [C#] tag from ARMORY CONTEXT."),
         clientDescriptor: z

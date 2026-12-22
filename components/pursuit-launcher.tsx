@@ -58,8 +58,9 @@ export function PursuitLauncher() {
         body: form,
       });
       if (!res.ok) {
-        const t = await res.text();
-        throw new Error(t || `HTTP ${res.status}`);
+        const detail = await res.json().catch(() => null);
+        throw new Error(res.status === 401 ? "Sign in again to start a pursuit." :
+          detail?.error || "Upload failed. Please try again.");
       }
       const data = (await res.json()) as { pursuitId: string };
       router.push(`/workspace/${data.pursuitId}`);

@@ -1,5 +1,7 @@
 "use client";
 
+import { RunDetails } from "./run-details";
+import type { StageStats } from "@/lib/engines/metrics";
 import { useEffect, useMemo, useState } from "react";
 import {
   CheckCircle2,
@@ -39,6 +41,7 @@ type EngineState<T> = {
   result?: T;
   error?: string;
   sources?: EngineSource[];
+  stats?: StageStats;
 };
 
 type RunState = {
@@ -89,7 +92,8 @@ function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
   useEffect(() => {
     const h = window.location.hash.replace("#", "");
     if (VALID_TABS.includes(h as EngineName)) {
-      setActiveTab(h as EngineName);
+      const frame = requestAnimationFrame(() => setActiveTab(h as EngineName));
+      return () => cancelAnimationFrame(frame);
     }
   }, []);
 
@@ -115,17 +119,18 @@ function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
             }
           | {
               type: "engine.sources";
+              stats?: StageStats;
               engine: EngineName;
               sources: EngineSource[];
             }
-          | { type: "engine.error"; engine: EngineName; error: string }
+          | { type: "engine.error"; stats?: StageStats; engine: EngineName; error: string }
           | { type: "run.done" }
           | { type: "run.error"; error: string };
 
         if (data.type === "engine.start") {
           setState((s) => ({
             ...s,
-            [data.engine]: { ...s[data.engine], status: "running" },
+            [data.engine]: { status: "running" },
           }));
         } else if (data.type === "engine.delta") {
           setState((s) => ({
@@ -152,12 +157,13 @@ function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
             [data.engine]: {
               ...s[data.engine],
               sources: data.sources,
+              stats: data.stats,
             },
           }));
         } else if (data.type === "engine.error") {
           setState((s) => ({
             ...s,
-            [data.engine]: { status: "error", error: data.error },
+            [data.engine]: { status: "error", error: data.error, stats: data.stats },
           }));
         } else if (data.type === "run.done") {
           setRunDone(true);
@@ -172,7 +178,9 @@ function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
     };
 
     es.onerror = () => {
-      // Browsers auto-reconnect. If the stream is fully closed, we've already run.done'd above.
+      if (es.readyState === EventSource.CLOSED) {
+        setRunError("Connection closed. Retry to reconnect or sign in again.");
+      }
     };
 
     return () => {
@@ -381,6 +389,12 @@ function WorkspaceBody({
             </button>
           </div>
         </div>
+        <RunDetails
+          stages={state}
+          length={pursuit.rfp.fullText.length}
+          matches={state.match.result?.matches?.length}
+          gaps={state.match.result?.gaps?.length}
+        />
         {runError && (
           <div className="flex items-center gap-2 rounded-md border border-jasper/40 bg-jasper/[0.04] px-3 py-2 text-sm text-jasper">
             <AlertCircle className="h-4 w-4 shrink-0" />

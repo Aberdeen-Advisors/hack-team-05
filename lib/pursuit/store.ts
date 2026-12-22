@@ -1,3 +1,5 @@
+import type { StageStats } from "@/lib/engines/metrics";
+import { encodePursuit, decodePursuit } from "./record";
 import { owns } from "@/lib/auth/policy";
 import { Index } from "@upstash/vector";
 import type { ParsedRfp } from "@/lib/rfp/parse";
@@ -90,6 +92,7 @@ const engineResultId = (id: string, engine: string) =>
 // ── Pursuit records ────────────────────────────────────────────────
 
 export async function savePursuit(record: PursuitRecord, ownerId: string): Promise<void> {
+  const metadata = encodePursuit({ ...record, ownerId });
   const index = getIndex();
   await withUpstashRetry(
     () =>
@@ -97,7 +100,7 @@ export async function savePursuit(record: PursuitRecord, ownerId: string): Promi
         {
           id: pursuitId(record.id),
           vector: sentinel(PURSUIT_SENTINEL),
-          metadata: { pursuit: JSON.stringify({ ...record, ownerId }) },
+          metadata,
         },
       ]),
     "savePursuit",
@@ -110,9 +113,8 @@ export async function loadPursuit(id: string, owner: string): Promise<PursuitRec
     const recs = await index.fetch([pursuitId(id)], { includeMetadata: true });
     const first = recs?.[0];
     if (!first?.metadata) return null;
-    const raw = (first.metadata as Record<string, unknown>).pursuit;
-    if (typeof raw !== "string") return null;
-    const record = JSON.parse(raw) as PursuitRecord & { ownerId?: string };
+    const record = decodePursuit(first.metadata) as PursuitRecord & { ownerId?: string };
+    if (!record) return null;
     if (!owns(record, owner) || record.id !== id) return null;
     delete record.ownerId;
     return record;
@@ -131,6 +133,7 @@ export function newPursuitId(): string {
 // re-burn 5–6 minutes of LLM calls each time.
 
 export type CachedResults = Partial<{
+  stats: Record<string, StageStats>;
   understand: unknown;
   strategize: unknown;
   match: unknown;
@@ -155,6 +158,7 @@ export type CachedResults = Partial<{
  * fail silently.
  */
 type PursuitMeta = Partial<{
+  stats: Record<string, StageStats>;
   sources: Record<string, unknown>;
   runDone: boolean;
   leaseUntil: number;
@@ -273,14 +277,11 @@ const writeChains: Map<string, Promise<unknown>> = new Map();
 function serializeWrite<T>(id: string, fn: () => Promise<T>): Promise<T> {
   const prev = writeChains.get(id) ?? Promise.resolve();
   const next = prev.catch(() => undefined).then(fn);
-  writeChains.set(
-    id,
-    next.finally(() => {
-      // Clean up so the map doesn't grow forever. Only drop if we're still
-      // the head of the chain (a later write may have already extended it).
-      if (writeChains.get(id) === next) writeChains.delete(id);
-    }),
-  );
+  writeChains.set(id, next);
+  const clear = () => {
+    if (writeChains.get(id) === next) writeChains.delete(id);
+  };
+  void next.then(clear, clear);
   return next;
 }
 
@@ -309,12 +310,14 @@ export function saveEngineSources(
   id: string,
   engine: string,
   sources: unknown,
+  stats?: StageStats,
 ): Promise<void> {
   return serializeWrite(id, async () => {
     const existing = await loadPursuitMeta(id);
     await writeMeta(id, {
       ...existing,
       sources: { ...(existing.sources ?? {}), [engine]: sources },
+      stats: stats ? { ...existing.stats, [engine]: stats } : existing.stats,
     });
   });
 }
