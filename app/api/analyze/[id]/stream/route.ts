@@ -88,6 +88,11 @@ export async function GET(
         }
       }, 20000);
 
+      let failureMessage: string | undefined;
+      const report: typeof send = event => {
+        if (event.type === "engine.error") failureMessage ??= event.error;
+        send(event);
+      };
       try {
         // Replay any cached engines instantly. This handles page refreshes,
         // multi-tab, and screenshotting without re-running the LLM.
@@ -129,7 +134,7 @@ export async function GET(
             missing,
             "— resuming missing engines",
           );
-          await runWithLease(id, pursuit, cached, send);
+          await runWithLease(id, pursuit, cached, report);
         } else if ((cached.leaseUntil ?? 0) > Date.now()) {
           // Another invocation owns the run (this is a reconnect / second
           // tab). Do NOT start a duplicate orchestration - poll the cache
@@ -170,13 +175,13 @@ export async function GET(
           }
           if (!finished && !latest.runDone) {
             // Take over: the owning invocation crashed. Resume from cache.
-            await runWithLease(id, pursuit, latest, send);
+            await runWithLease(id, pursuit, latest, report);
           }
         } else {
-          await runWithLease(id, pursuit, cached, send);
+          await runWithLease(id, pursuit, cached, report);
         }
       } catch {
-        send({ type: "run.error", error: "Analysis stopped. Retry to resume from saved stages." });
+        send({ type: "run.error", error: failureMessage ?? "Analysis stopped. Retry to resume from saved stages." });
       } finally {
         clearInterval(heartbeat);
         if (controller.desiredSize !== null) controller.close();

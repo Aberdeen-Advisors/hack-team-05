@@ -1,4 +1,5 @@
 import { embedText } from "./embed";
+import { diagnose } from "../engines/failure";
 import { queryVector } from "./store";
 import type { DocType, RetrieveHit } from "./types";
 
@@ -11,7 +12,9 @@ export async function retrieve(
   query: string,
   opts: RetrieveOpts = {},
 ): Promise<RetrieveHit[]> {
-  const vector = await embedText(query);
+  const vector = await embedText(query).catch((error) => {
+    throw diagnose("embedding", error);
+  });
   let filter: string | undefined;
   if (opts.docType) {
     const types = Array.isArray(opts.docType) ? opts.docType : [opts.docType];
@@ -21,7 +24,9 @@ export async function retrieve(
       filter = types.map((t) => `docType = '${t}'`).join(" OR ");
     }
   }
-  return queryVector(vector, { topK: opts.k ?? 6, filter });
+  return queryVector(vector, { topK: opts.k ?? 6, filter }).catch((error) => {
+    throw diagnose("search", error);
+  });
 }
 
 /**

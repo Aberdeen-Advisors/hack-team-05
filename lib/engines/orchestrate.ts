@@ -1,6 +1,7 @@
 import { NoObjectGeneratedError, type LanguageModelUsage } from "ai";
 import { stageStats, type StageStats } from "./metrics";
 import { pursuitModel } from "./model";
+import { diagnose } from "./failure";
 import type { PursuitRecord } from "@/lib/pursuit/store";
 import {
   runUnderstand,
@@ -122,15 +123,19 @@ export async function orchestrate(
         }
         attempts.push(await usage);
       } catch (err) {
-        const invalid = NoObjectGeneratedError.isInstance(err);
+        const failure = diagnose("generation", err);
+        const invalid = failure.code === "unavailable" && NoObjectGeneratedError.isInstance(err);
         attempts.push(invalid ? err.usage ?? await usage : undefined);
         if (invalid && pass === 0 && err.finishReason !== "content-filter") {
           await onEvent({ type: "engine.start", engine });
           continue;
         }
-        const message = engineLabel(engine) + (invalid
-          ? " could not produce a valid response. Review the input and retry."
-          : " was interrupted. Retry to resume saved work.");
+        const message = engineLabel(engine) + " — " + (invalid
+          ? "The response did not match the required format. Review the input and retry."
+          : failure.message);
+        console.warn("[pursuit] stage failed", {
+          engine, operation: failure.operation, code: invalid ? "format" : failure.code,
+        });
         await onEvent({ type: "engine.error", engine, error: message, stats: stageStats(model, started, attempts) });
         throw new Error(message);
       }
