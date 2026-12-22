@@ -7,12 +7,15 @@ declare module "next-auth" {
   interface Session { pilot?: Pilot }
 }
 declare module "next-auth/jwt" {
-  interface JWT { pilot?: Pilot }
+  interface JWT { pilot?: Pilot; accessMode?: string }
 }
 
 const tenantId = process.env.ENTRA_TENANT_ID?.trim().toLowerCase() ?? "";
 const clientId = process.env.ENTRA_CLIENT_ID?.trim() ?? "";
 const clientSecret = process.env.ENTRA_CLIENT_SECRET ?? "";
+const accessMode = process.env.ENTRA_ACCESS_MODE === "members" ? "members" : "assigned";
+const readPilot = (claims: Record<string, unknown>) =>
+  pilotFromClaims(claims, tenantId, Date.now(), accessMode);
 export const configured = !!(validId(tenantId) && validId(clientId) && clientSecret &&
   process.env.NEXTAUTH_SECRET && process.env.NEXTAUTH_URL);
 
@@ -32,19 +35,20 @@ export const options: NextAuthOptions = {
   ],
   callbacks: {
     signIn({ profile }) {
-      return !!profile && !!pilotFromClaims(profile as Record<string, unknown>, tenantId);
+      return !!profile && !!readPilot(profile as Record<string, unknown>);
     },
     jwt({ token, profile }) {
       if (profile) {
-        const pilot = pilotFromClaims(profile as Record<string, unknown>, tenantId);
+        const pilot = readPilot(profile as Record<string, unknown>);
         if (!pilot) throw new Error("Pilot access required");
         token.pilot = pilot;
+        token.accessMode = accessMode;
       }
       return token;
     },
     session({ session, token }) {
       const pilot = token.pilot;
-      if (pilot && pilot.until > Date.now() && pilot.owner.startsWith(tenantId + ":")) {
+      if (token.accessMode === accessMode && pilot && pilot.until > Date.now() && pilot.owner.startsWith(tenantId + ":")) {
         session.pilot = pilot;
       }
       return session;
