@@ -27,7 +27,7 @@
 
 <p align="center">
   <img alt="Next.js 16" src="https://img.shields.io/badge/Next.js-16-000?style=flat-square&logo=next.js&logoColor=white" />
-  <img alt="Claude Opus 4.7 + Sonnet 4.6" src="https://img.shields.io/badge/Claude-Opus%204.7%20%2B%20Sonnet%204.6-D97757?style=flat-square" />
+  <img alt="Configurable model" src="https://img.shields.io/badge/Gateway-Configurable%20model-D97757?style=flat-square" />
   <img alt="Upstash Vector 1536-dim" src="https://img.shields.io/badge/Upstash%20Vector-1536--dim-00E9A3?style=flat-square" />
   <img alt="Aberdeen Blue + Verdigris" src="https://img.shields.io/badge/palette-Aberdeen%20Blue%20%2B%20Verdigris-44B0B1?style=flat-square&labelColor=09375F" />
 </p>
@@ -262,13 +262,22 @@ Organizers / coaches: Liv DeSantis, Kyle Kramer.
 
 ## Getting it running (technical)
 
+### Choosing the pursuit model
+
+Set the server-only variable `PURSUIT_MODEL` in the intended Vercel environment and redeploy, or edit `.env.local` and restart the development server. Leave it unset or blank for `anthropic/claude-sonnet-5`. To benchmark in Preview, set `PURSUIT_MODEL=anthropic/claude-sonnet-5.6`. Remove the override and redeploy to roll back.
+
+Use an approved Gateway ID that supports structured output, streaming and the current token limits. Check provider access before use. Invalid IDs fail the request. This setting applies to new model calls only. Existing pursuits replay cached stages and a resumed run can mix versions. For each comparison, upload the same synthetic file as a new pursuit, verify the selected model in Gateway logs and check all five results. Compare quality, time and cost before changing production.
+
+Run `npx tsx --test lib/engines/model.test.ts` to check selection and rollback locally.
+
+
 <details>
 <summary>Click to expand: developer setup, environment variables, and deployment</summary>
 
 ### Stack
 
 - Next.js 16 App Router · TypeScript · Tailwind 4 · shadcn/ui · Poppins
-- Vercel AI Gateway routing to `anthropic/claude-opus-4-7` (orchestrator) + `anthropic/claude-sonnet-4-6` (parallel engines) + `openai/text-embedding-3-small` (embeddings)
+- Vercel AI Gateway uses the configured pursuit model for all five stages. Embeddings use `openai/text-embedding-3-small` separately.
 - Upstash Vector for embedding storage
 - Microsoft Graph (application-permission client-credentials) for the SharePoint Armory
 - `pptxgenjs` + `docx` for exports

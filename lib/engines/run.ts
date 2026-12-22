@@ -32,12 +32,7 @@ import {
   type ProposalDraft,
 } from "./schemas";
 
-// Sonnet 5 for every engine. Previously Create ran on Opus 5, but Opus is
-// 2.5x the input price and 2.5x the output price of Sonnet 5 ($5/$25 vs
-// $2/$10 per MTok) for a structured drafting task that Sonnet 5 handles at
-// the same quality — every prompt caching benefit also compounds when every
-// engine shares the same model.
-const ENGINE_MODEL = "anthropic/claude-sonnet-5";
+import { pursuitModel } from "./model";
 
 export type EngineName =
   | "understand"
@@ -110,7 +105,6 @@ function runEngine<T>(args: {
   cachedPrefix: string;
   /** Engine-specific remainder - method, priors, Armory context, task. */
   prompt: string;
-  model?: string;
   /**
    * Output-token cap. Anthropic defaults to 4096, which truncates even the
    * Understand engine mid-JSON on a large RFP (20+ requirement rows each with
@@ -122,7 +116,7 @@ function runEngine<T>(args: {
   maxOutputTokens?: number;
 }) {
   return streamObject({
-    model: gateway.languageModel(args.model ?? ENGINE_MODEL),
+    model: gateway.languageModel(pursuitModel()),
     schema: args.schema,
     system: args.system,
     messages: [
