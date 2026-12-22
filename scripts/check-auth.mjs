@@ -28,6 +28,13 @@ for (const enabled of [false, true]) {
       ["GET","pursuit/example/results"],["PATCH","pursuit/example/results"],["POST","pursuit/example/reset"],
     ]) assert.equal((await get("/api/" + path, method)).status, 401, path);
     assert.equal((await get("/api/armory/sync")).status, 405);
+    if (enabled) {
+      const signIn = await get("/api/auth/signin");
+      assert.equal(signIn.status, 200);
+      const html = await signIn.text();
+      assert.match(html, /Sign in with Microsoft/i);
+      assert.ok(html.includes("/api/auth/signin/azure-ad"));
+    }
     const providers = await get("/api/auth/providers");
     assert.equal(providers.status, enabled ? 200 : 503);
     if (enabled) assert.equal((await providers.json())["azure-ad"].callbackUrl, origin + "/api/auth/callback/azure-ad");
