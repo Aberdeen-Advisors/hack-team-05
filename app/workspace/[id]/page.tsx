@@ -18,7 +18,7 @@ export default async function WorkspacePage({
 
   return (
     <div className="flex min-h-screen flex-col">
-      <SiteHeader />
+      <SiteHeader name={pilot.displayName} />
       <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-6 px-6 py-8">
         <Workspace pursuit={pursuit} />
       </main>

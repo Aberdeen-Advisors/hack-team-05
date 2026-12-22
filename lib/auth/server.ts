@@ -20,6 +20,7 @@ export const configured = !!(validId(tenantId) && validId(clientId) && clientSec
   process.env.NEXTAUTH_SECRET && process.env.NEXTAUTH_URL);
 
 export const options: NextAuthOptions = {
+  pages: { signIn: "/signin", error: "/signin" },
   secret: process.env.NEXTAUTH_SECRET,
   session: { strategy: "jwt", maxAge: 3600 },
   providers: [
@@ -58,12 +59,14 @@ export const options: NextAuthOptions = {
 
 export async function currentPilot() {
   if (!configured) return null;
-  return (await getServerSession(options))?.pilot ?? null;
+  const session = await getServerSession(options);
+  if (!session?.pilot) return null;
+  return { ...session.pilot, displayName: session.user?.name?.trim() || "" };
 }
 
 export async function requirePilot() {
   if (!configured) redirect("/setup");
   const pilot = await currentPilot();
-  if (!pilot) redirect("/api/auth/signin");
+  if (!pilot) redirect("/signin");
   return pilot;
 }

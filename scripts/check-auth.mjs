@@ -20,7 +20,7 @@ for (const enabled of [false, true]) {
     for (const path of ["/", "/roadmap", "/workspace/example"]) {
       const res = await get(path);
       assert.equal(res.status, 307, path);
-      assert.equal(new URL(res.headers.get("location"), origin).pathname, enabled ? "/api/auth/signin" : "/setup");
+      assert.equal(new URL(res.headers.get("location"), origin).pathname, enabled ? "/signin" : "/setup");
     }
     for (const [method, path] of [
       ["POST","analyze"],["GET","analyze/example/stream"],["POST","export/docx"],
@@ -29,11 +29,15 @@ for (const enabled of [false, true]) {
     ]) assert.equal((await get("/api/" + path, method)).status, 401, path);
     assert.equal((await get("/api/armory/sync")).status, 405);
     if (enabled) {
-      const signIn = await get("/api/auth/signin");
+      const entry = await get("/api/auth/signin");
+      assert.equal(new URL(entry.headers.get("location"), origin).pathname, "/signin");
+      const signIn = await get("/signin");
       assert.equal(signIn.status, 200);
       const html = await signIn.text();
       assert.match(html, /Sign in with Microsoft/i);
-      assert.ok(html.includes("/api/auth/signin/azure-ad"));
+      assert.ok(html.includes("/brand/aberdeen-logo.svg"));
+      assert.ok(html.includes("Pursuit Accelerator"));
+      assert.match(await (await get("/signin?error=AccessDenied")).text(), /have access/);
     }
     const providers = await get("/api/auth/providers");
     assert.equal(providers.status, enabled ? 200 : 503);

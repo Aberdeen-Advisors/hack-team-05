@@ -299,7 +299,7 @@ const ASKS: Ask[] = [
 export const dynamic = 'force-dynamic';
 
 export default async function RoadmapPage() {
-  await requirePilot();
+  const pilot = await requirePilot();
   const counts = {
     now: CAPABILITIES.filter((c) => c.phase === "now").length,
     next: CAPABILITIES.filter((c) => c.phase === "next").length,
@@ -308,7 +308,7 @@ export default async function RoadmapPage() {
 
   return (
     <div className="flex min-h-screen flex-col">
-      <SiteHeader />
+      <SiteHeader name={pilot.displayName} />
 
       {/* ─── HERO ─────────────────────────────────────────────────────── */}
       <section className="relative overflow-hidden bg-aberdeen-blue">
