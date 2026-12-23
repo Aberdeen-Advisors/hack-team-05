@@ -1,4 +1,5 @@
 import type { NextConfig } from "next";
+import { execFileSync } from "node:child_process";
 
 const nextConfig: NextConfig = {
   // Disabled so the workspace SSE stream isn't double-opened + torn down by
@@ -22,4 +23,19 @@ const nextConfig: NextConfig = {
   },
 };
 
-export default nextConfig;
+export default function config(phase: string) {
+  if (phase === "phase-production-build") {
+    if (process.env.VERCEL_ENV !== "preview" ||
+        process.env.VERCEL_GIT_COMMIT_REF !== "feature/entra-sign-in" ||
+        !process.env.AI_GATEWAY_API_KEY?.trim()) {
+      throw new Error("Expected the branch Preview environment and Gateway key.");
+    }
+    execFileSync(process.execPath, ["--import", "tsx", "-e", `
+      const { embedText } = require("./lib/armory/embed.ts");
+      embedText("Preview connectivity test").then(v => {
+        process.exit(v.length === 1536 && v.every(Number.isFinite) ? 0 : 1);
+      }).catch(() => process.exit(1));
+    `], { timeout: 30000, stdio: "ignore" });
+  }
+  return nextConfig;
+}
