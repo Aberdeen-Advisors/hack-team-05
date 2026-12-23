@@ -12,22 +12,10 @@ import {
   ShadingType,
 } from "docx";
 import { brand } from "@/lib/branding";
-import type {
-  OpportunityBrief,
-  ProposalDraft,
-  WinStrategy,
-  EvidenceMap,
-  SolutionBlueprint,
-} from "@/lib/engines/schemas";
 import { loadSpine, needsInput, type SpineSection } from "./spine";
 
-type Results = {
-  understand?: OpportunityBrief;
-  strategize?: WinStrategy;
-  match?: EvidenceMap;
-  design?: SolutionBlueprint;
-  create?: ProposalDraft;
-};
+import { deliverablesFor, referenceRequirements, REFERENCE_CHECK } from "./requirements";
+import { EMPTY_SEARCH, prepareExport, type Results } from "./claims";
 
 type Block = Paragraph | Table;
 
@@ -217,7 +205,7 @@ const BUILDERS: Record<string, SectionBuilder> = {
       P(
         `Thank you for the opportunity to respond${
           opp ? ` on ${opp}` : ""
-        }. This letter accompanies Aberdeen's response and confirms that we have addressed every required section of the solicitation.`,
+        }. This letter accompanies Aberdeen's draft response.`,
       ),
     );
     if (scope) {
@@ -229,7 +217,7 @@ const BUILDERS: Record<string, SectionBuilder> = {
     }
     blocks.push(
       NeedsInput(
-        "signed transmittal letter with proposal validity period, key personnel availability, and MSA / NDA readiness",
+        "verify requirements coverage and provide a signed transmittal letter with proposal validity period, key personnel availability, and MSA / NDA readiness",
         "relationship owner",
       ),
     );
@@ -249,6 +237,11 @@ const BUILDERS: Record<string, SectionBuilder> = {
         ),
       );
     }
+    const constraints = r.understand?.risksAndConstraints ?? [];
+    if (constraints.length) {
+      blocks.push(H2("Risks and client constraints"));
+      for (const item of constraints) blocks.push(Bullet(item));
+    }
     return blocks;
   },
 
@@ -256,6 +249,7 @@ const BUILDERS: Record<string, SectionBuilder> = {
     const blocks: Block[] = [];
     const matches = r.match?.matches ?? [];
     if (matches.length === 0) {
+      if (r.match?.matches?.length === 0) blocks.push(P(EMPTY_SEARCH));
       blocks.push(
         NeedsInput(
           "three closest analog engagements with measurable outcomes",
@@ -273,7 +267,7 @@ const BUILDERS: Record<string, SectionBuilder> = {
             spacing: { after: 160 },
             children: [
               new TextRun({
-                text: "Outcome: ",
+                text: "Evidence for review: ",
                 bold: true,
                 color: JADE,
                 font: "Poppins",
@@ -321,14 +315,12 @@ const BUILDERS: Record<string, SectionBuilder> = {
 
   deliverables: (r) => {
     const blocks: Block[] = [];
-    // Pull "Deliverable if Awarded" requirements from the compliance matrix.
-    const deliverables = (r.understand?.requirements ?? []).filter(
-      (req) => req?.responseAction === "Deliverable if Awarded",
-    );
+    const { rows: deliverables, warnings } = deliverablesFor(r.understand);
     if (deliverables.length === 0) {
+      for (const warning of warnings) blocks.push(P(warning));
       blocks.push(
         NeedsInput(
-          "named deliverables D1..Dn tied to workstreams and decision gates",
+          "verify deliverable IDs and scope against the original request",
           "engagement lead",
         ),
       );
@@ -361,9 +353,9 @@ const BUILDERS: Record<string, SectionBuilder> = {
         ),
       }),
       ...deliverables.map(
-        (d, i) =>
+        d =>
           new TableRow({
-            children: [`D${i + 1}`, d.requirement].map(
+            children: [d.id || "?", d.title].map(
               (v, idx) =>
                 new TableCell({
                   width: {
@@ -388,16 +380,18 @@ const BUILDERS: Record<string, SectionBuilder> = {
       ),
     ];
     blocks.push(new Table({ rows, width: { size: 100, type: WidthType.PERCENTAGE } }));
+    for (const warning of warnings) blocks.push(P(warning));
     return blocks;
   },
 
   team: (r) => {
     const blocks: Block[] = [];
     const staffing = r.design?.staffingModel ?? [];
+    blocks.push(P("Proposed staffing is subject to confirmation."));
     if (staffing.length === 0) {
       blocks.push(
         NeedsInput(
-          "named senior team with roles, time commitment, and skills evidenced from the roster",
+          "confirm names, roles, credentials, allocations and availability with the staffing lead",
           "practice lead",
         ),
       );
@@ -460,18 +454,16 @@ const BUILDERS: Record<string, SectionBuilder> = {
     blocks.push(new Table({ rows, width: { size: 100, type: WidthType.PERCENTAGE } }));
     blocks.push(
       NeedsInput(
-        "confirm named individuals, real bios, credentials, and availability against proposed start",
+        "confirm names, bios, credentials and availability for the proposed start date",
         "practice lead",
       ),
     );
     return blocks;
   },
 
-  references: () => [
-    NeedsInput(
-      "three contactable client references — most recent, most analogous, most senior",
-      "relationship owner",
-    ),
+  references: r => [
+    ...referenceRequirements(r.understand).map(line => P(line)),
+    NeedsInput(REFERENCE_CHECK, "relationship owner"),
   ],
 
   timeline: (r) => {
@@ -764,7 +756,8 @@ export async function buildProposal(args: {
   opportunityName?: string;
   results: Results;
 }): Promise<Buffer> {
-  const { opportunityName, results } = args;
+  const { opportunityName } = args;
+  const results = prepareExport(args.results);
   const spine = await loadSpine();
 
   const children: Block[] = [

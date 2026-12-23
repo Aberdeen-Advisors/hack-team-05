@@ -2,19 +2,13 @@ import PptxGenJS from "pptxgenjs";
 import { brand } from "@/lib/branding";
 import type {
   OpportunityBrief,
-  ProposalDraft,
   WinStrategy,
   EvidenceMap,
   SolutionBlueprint,
 } from "@/lib/engines/schemas";
 
-type Results = {
-  understand?: OpportunityBrief;
-  strategize?: WinStrategy;
-  match?: EvidenceMap;
-  design?: SolutionBlueprint;
-  create?: ProposalDraft;
-};
+import { deliverablesFor, referenceRequirements, REFERENCE_CHECK } from "./requirements";
+import { EMPTY_SEARCH, prepareExport, type Results } from "./claims";
 
 const BLUE = brand.colors.aberdeenBlue.replace("#", "");
 const TEAL = brand.colors.verdigris.replace("#", "");
@@ -34,7 +28,8 @@ export async function buildDeck(args: {
   opportunityName?: string;
   results: Results;
 }): Promise<Buffer> {
-  const { opportunityName, results } = args;
+  const { opportunityName } = args;
+  const results = prepareExport(args.results);
   const pptx = new PptxGenJS();
   pptx.layout = "LAYOUT_WIDE";
   pptx.title = `${brand.companyName} — ${opportunityName ?? "Pursuit Deck"}`;
@@ -84,6 +79,13 @@ export async function buildDeck(args: {
   if (results.understand) {
     withSection("Our Understanding", () => {
       understandingSlide(pptx, results.understand!);
+      const brief = results.understand!;
+      const risks = brief.risksAndConstraints ?? [];
+      const mandatory = (brief.requirements ?? [])
+        .filter(row => row.mandatory && row.responseAction === "Acknowledge / Confirm")
+        .map(row => row.requirement);
+      requirementSlides(pptx, "Additional client requirements",
+        [...new Set([...risks, ...mandatory])].filter(line => !risks.slice(0, 4).includes(line)));
     });
   }
 
@@ -101,8 +103,14 @@ export async function buildDeck(args: {
     });
   }
 
+  const { rows, warnings } = deliverablesFor(results.understand);
+  requirementSlides(pptx, "Required deliverables", [
+    ...rows.map(row => row.id ? row.id + " — " + row.title : row.title),
+    ...warnings,
+  ]);
+
   // ── 4. Team ──────────────────────────────────────────────────────
-  if (results.design?.staffingModel?.length) {
+  if (results.design) {
     withSection("The Team", () => {
       teamSlide(pptx, results.design!);
     });
@@ -115,12 +123,23 @@ export async function buildDeck(args: {
         matchSlide(pptx, m, i),
       );
     });
+  } else if (results.match?.matches?.length === 0) {
+    const slide = pptx.addSlide({ masterName: "ABERDEEN" });
+    contentTitle(slide, "Relevant experience", "Evidence review needed", EMPTY_SEARCH);
+    bottomBanner(slide, "[NEEDS INPUT] Practice lead to verify relevant examples before use.");
+  }
+
+  const references = referenceRequirements(results.understand);
+  if (references.length) {
+    requirementSlides(pptx, "Client references", [
+      ...references, "[NEEDS INPUT] Relationship owner to " + REFERENCE_CHECK + ".",
+    ]);
   }
 
   // ── 6. Timeline (post-award delivery) ────────────────────────────
   if (results.design?.deliveryTimeline?.length) {
     withSection("Timeline", () => {
-      timelineSlide(pptx, results.design!);
+      timelineSlides(pptx, results.design!.deliveryTimeline);
     });
   }
 
@@ -370,6 +389,20 @@ function bottomBanner(s: PptxGenJS.Slide, text: string) {
   });
 }
 
+function requirementSlides(pptx: PptxGenJS, title: string, lines: string[]) {
+  for (let start = 0; start < lines.length; start += 5) {
+    const slide = pptx.addSlide({ masterName: "ABERDEEN" });
+    contentTitle(slide, "Client requirements", start ? title + " (continued)" : title);
+    lines.slice(start, start + 5).forEach((text, index) => {
+      slide.addText(text, {
+        x: 0.65, y: 1.65 + index * 1.05, w: 11.9, h: 0.95,
+        fontFace: FONT, fontSize: 15, fit: "shrink", valign: "middle",
+        color: text.startsWith("[NEEDS INPUT]") ? "92400E" : ONYX,
+      });
+    });
+  }
+}
+
 function understandingSlide(pptx: PptxGenJS, u: OpportunityBrief) {
   const s = pptx.addSlide({ masterName: "ABERDEEN" });
   contentTitle(
@@ -577,7 +610,7 @@ function matchSlide(
   });
 
   // Right column — outcome callout + requirements addressed
-  columnHeader(s, 8.3, 2.6, 4.4, "Outcome", JADE);
+  columnHeader(s, 8.3, 2.6, 4.4, "Evidence for review", JADE);
 
   if (m.outcome) {
     s.addText(m.outcome, {
@@ -690,11 +723,15 @@ function teamSlide(pptx: PptxGenJS, d: SolutionBlueprint) {
   contentTitle(
     s,
     "Team",
-    "Who Aberdeen brings",
-    "Senior-led. Named in the full proposal. Allocation sized to the engagement.",
+    "Proposed team",
+    "Proposed staffing and allocations are subject to confirmation.",
   );
 
   const staffing = (d.staffingModel ?? []).slice(0, 8);
+  if (!staffing.length) {
+    bottomBanner(s, "[NEEDS INPUT] Practice lead to confirm names, roles, credentials and availability.");
+    return;
+  }
   const rows = staffing.map((p) => [
     { text: p.role, options: { bold: true, color: BLUE } },
     { text: p.responsibility, options: { color: ONYX } },
@@ -724,23 +761,30 @@ function teamSlide(pptx: PptxGenJS, d: SolutionBlueprint) {
 
   bottomBanner(
     s,
-    "Real names, real bios, real credentials — confirmed against roster availability in the full proposal.",
+    "[NEEDS INPUT] Practice lead to confirm names, bios, credentials and availability.",
   );
 }
 
-/**
- * Post-award delivery timeline — Week N milestones on a chevron rail.
- * Per the spine: "Phased, gate-based, aligned to their start date."
- */
-function timelineSlide(pptx: PptxGenJS, d: SolutionBlueprint) {
-  const s = pptx.addSlide({ masterName: "ABERDEEN" });
-  contentTitle(s, "Timeline", "Delivery milestones after award");
+// Balance pages so a ninth milestone does not sit alone on a second slide.
+function timelineSlides(pptx: PptxGenJS, timeline: SolutionBlueprint["deliveryTimeline"]) {
+  const pages = Math.ceil(timeline.length / 8);
+  for (let page = 0; page < pages; page++) {
+    const start = Math.ceil(page * timeline.length / pages);
+    const end = Math.ceil((page + 1) * timeline.length / pages);
+    const slide = pptx.addSlide({ masterName: "ABERDEEN" });
+    const title = "Delivery milestones after award" + (page ? " (continued)" : "");
+    contentTitle(slide, "Timeline", title);
+    timelineRows(slide, timeline.slice(start, end));
+    bottomBanner(slide, pages === 1
+      ? "Proposed delivery schedule"
+      : `Milestones ${start + 1}–${end} of ${timeline.length}     |     Page ${page + 1} of ${pages}`);
+  }
+}
 
-  const items = (d.deliveryTimeline ?? []).slice(0, 8);
-  if (items.length === 0) return;
-
-  const y0 = 2.6;
-  const rowH = 0.55;
+function timelineRows(s: PptxGenJS.Slide, items: SolutionBlueprint["deliveryTimeline"]) {
+  // Reserve space between the title rule at 1.55 and the banner at 6.55 inches.
+  const rowH = Math.min(0.8, 4.4 / items.length);
+  const y0 = 2.0 + (4.4 - rowH * items.length) / 2;
   items.forEach((m, i) => {
     const y = y0 + i * rowH;
     // Week pill
@@ -777,11 +821,6 @@ function timelineSlide(pptx: PptxGenJS, d: SolutionBlueprint) {
       valign: "middle",
     });
   });
-
-  bottomBanner(
-    s,
-    "Week-by-week grid, not a phase diagram. Sized to the client's stated engagement length.",
-  );
 }
 
 /**
