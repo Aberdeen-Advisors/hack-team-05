@@ -1,3 +1,4 @@
+import { OversizedPursuit } from "@/lib/pursuit/record";
 import { currentPilot } from "@/lib/auth/server";
 import { NextResponse } from "next/server";
 import { parseRfp } from "@/lib/rfp/parse";
@@ -50,7 +51,10 @@ export async function POST(req: Request) {
       jurisdiction: rfp.jurisdiction,
     });
   } catch (err) {
-    console.error("[analyze] failed", err);
+    if (err instanceof OversizedPursuit) {
+      return NextResponse.json({ error: "The extracted text exceeds storage capacity. Upload a shorter document and check omitted sections separately." }, { status: 413 });
+    }
+    console.error("[analyze] upload failed");
     const raw = err instanceof Error ? err.message : String(err);
     // Surface a user-actionable message for known transient backend failures.
     const isUpstashOutage =
@@ -58,7 +62,7 @@ export async function POST(req: Request) {
       /ETIMEDOUT|ECONNRESET|ENOTFOUND/i.test(raw);
     const message = isUpstashOutage
       ? "Our vector store (Upstash) is temporarily unavailable. Please try uploading again in a minute."
-      : raw;
+      : "Unable to process this file. Check the file type and try again.";
     return NextResponse.json(
       { error: message, transient: isUpstashOutage },
       { status: isUpstashOutage ? 503 : 500 },

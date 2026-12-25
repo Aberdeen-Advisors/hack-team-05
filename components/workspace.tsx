@@ -1,5 +1,7 @@
 "use client";
 
+import { RunDetails } from "./run-details";
+import type { StageStats } from "@/lib/engines/metrics";
 import { useEffect, useMemo, useState } from "react";
 import {
   CheckCircle2,
@@ -39,6 +41,7 @@ type EngineState<T> = {
   result?: T;
   error?: string;
   sources?: EngineSource[];
+  stats?: StageStats;
 };
 
 type RunState = {
@@ -89,7 +92,8 @@ function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
   useEffect(() => {
     const h = window.location.hash.replace("#", "");
     if (VALID_TABS.includes(h as EngineName)) {
-      setActiveTab(h as EngineName);
+      const frame = requestAnimationFrame(() => setActiveTab(h as EngineName));
+      return () => cancelAnimationFrame(frame);
     }
   }, []);
 
@@ -115,17 +119,18 @@ function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
             }
           | {
               type: "engine.sources";
+              stats?: StageStats;
               engine: EngineName;
               sources: EngineSource[];
             }
-          | { type: "engine.error"; engine: EngineName; error: string }
+          | { type: "engine.error"; stats?: StageStats; engine: EngineName; error: string }
           | { type: "run.done" }
           | { type: "run.error"; error: string };
 
         if (data.type === "engine.start") {
           setState((s) => ({
             ...s,
-            [data.engine]: { ...s[data.engine], status: "running" },
+            [data.engine]: { status: "running" },
           }));
         } else if (data.type === "engine.delta") {
           setState((s) => ({
@@ -152,12 +157,13 @@ function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
             [data.engine]: {
               ...s[data.engine],
               sources: data.sources,
+              stats: data.stats,
             },
           }));
         } else if (data.type === "engine.error") {
           setState((s) => ({
             ...s,
-            [data.engine]: { status: "error", error: data.error },
+            [data.engine]: { status: "error", error: data.error, stats: data.stats },
           }));
         } else if (data.type === "run.done") {
           setRunDone(true);
@@ -172,7 +178,9 @@ function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
     };
 
     es.onerror = () => {
-      // Browsers auto-reconnect. If the stream is fully closed, we've already run.done'd above.
+      if (es.readyState === EventSource.CLOSED) {
+        setRunError("Connection closed. Retry to reconnect or sign in again.");
+      }
     };
 
     return () => {
@@ -252,7 +260,10 @@ function WorkspaceBody({
     [edits, streamedResults],
   );
 
-  const canExport =
+  const [maskBuyer, setMaskBuyer] = useState(false);
+  const [aliases, setAliases] = useState("");
+  const canMask = pursuit.clientName?.trim() || aliases.split(",").some(s => s.trim());
+  const canExport = (!maskBuyer || canMask) &&
     runDone && effectiveResults.understand && effectiveResults.create;
 
   async function exportFile(kind: "pptx" | "docx") {
@@ -264,19 +275,21 @@ function WorkspaceBody({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           pursuitId: pursuit.id,
-          opportunityName: pursuit.opportunityName,
+          maskBuyer,
+          aliases: maskBuyer ? aliases : "",
           results: effectiveResults,
         }),
       });
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) {
+        const message = await res.json().catch(() => null);
+        throw new Error(message?.error ?? "Export failed");
+      }
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download =
-        kind === "pptx"
-          ? `${(pursuit.opportunityName ?? "pursuit").replace(/\s+/g, "-")}-deck.pptx`
-          : `${(pursuit.opportunityName ?? "pursuit").replace(/\s+/g, "-")}-proposal.docx`;
+      const encoded = res.headers.get("Content-Disposition")?.match(/filename\*=UTF-8''([^;]+)/i);
+      a.download = encoded ? decodeURIComponent(encoded[1]) : "Proposal." + kind;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -381,10 +394,38 @@ function WorkspaceBody({
             </button>
           </div>
         </div>
+        <div className="space-y-2 text-sm text-aberdeen-blue">
+          <label className="flex items-center gap-2">
+            <input type="checkbox" checked={maskBuyer} disabled={!!exporting}
+              onChange={e => setMaskBuyer(e.target.checked)} />
+            Mask the current buyer in Word and PowerPoint
+          </label>
+          {maskBuyer && (
+            <label className="block text-xs">
+              {pursuit.clientName?.trim() ? "Also mask short names and brands" : "Enter the buyer name, short names and brands"} (comma-separated)
+              <input className="mt-1 block w-full rounded border p-2" value={aliases} maxLength={1000}
+                disabled={!!exporting} onChange={e => setAliases(e.target.value)} />
+              The title and filename become generic. Review both files for unlisted names and identifying details.
+            </label>
+          )}
+        </div>
+        <RunDetails
+          stages={state}
+          length={pursuit.rfp.fullText.length}
+          matches={state.match.result?.matches?.length}
+          gaps={state.match.result?.gaps?.length}
+        />
         {runError && (
           <div className="flex items-center gap-2 rounded-md border border-jasper/40 bg-jasper/[0.04] px-3 py-2 text-sm text-jasper">
-            <AlertCircle className="h-4 w-4" />
-            {runError}
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span className="flex-1">{runError}</span>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="shrink-0 rounded-md border border-jasper/40 bg-white px-3 py-1 text-xs font-medium text-jasper transition-colors hover:bg-jasper/10"
+            >
+              Retry
+            </button>
           </div>
         )}
       </div>

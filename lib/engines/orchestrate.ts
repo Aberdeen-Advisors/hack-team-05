@@ -1,3 +1,7 @@
+import { NoObjectGeneratedError, type LanguageModelUsage } from "ai";
+import { stageStats, type StageStats } from "./metrics";
+import { pursuitModel } from "./model";
+import { diagnose } from "./failure";
 import type { PursuitRecord } from "@/lib/pursuit/store";
 import {
   runUnderstand,
@@ -30,11 +34,13 @@ export type EngineEvent =
     }
   | {
       type: "engine.sources";
+      stats?: StageStats;
       engine: EngineName;
       sources: EngineSource[];
     }
   | {
       type: "engine.error";
+      stats?: StageStats;
       engine: EngineName;
       error: string;
     }
@@ -83,6 +89,7 @@ export async function orchestrate(
       stream: {
         partialObjectStream: AsyncIterable<unknown>;
         object: Promise<unknown>;
+        usage: PromiseLike<LanguageModelUsage>;
       };
       sources: EngineSource[];
     }>,
@@ -90,19 +97,51 @@ export async function orchestrate(
     const cached = resume[engine];
     if (cached) return cached as T;
     await onEvent({ type: "engine.start", engine });
-    try {
-      const { stream, sources } = await launch();
-      for await (const partial of stream.partialObjectStream) {
-        await onEvent({ type: "engine.delta", engine, partial });
+
+    const started = Date.now();
+    const attempts: (LanguageModelUsage | undefined)[] = [];
+    const model = pursuitModel();
+    for (let pass = 0; ; pass++) {
+      let result: T;
+      let sources: EngineSource[];
+      let usage: Promise<LanguageModelUsage | undefined> | undefined;
+      try {
+        const response = await launch();
+        sources = response.sources;
+        const stream = response.stream;
+        usage = Promise.resolve(stream.usage).catch(() => undefined);
+        // Attach a rejection handler before consuming partial output.
+        const completed = Promise.resolve(stream.object);
+        void completed.catch(() => undefined);
+        for await (const partial of stream.partialObjectStream) {
+          await onEvent({ type: "engine.delta", engine, partial });
+        }
+        result = scrubCitationTokens(await completed) as T;
+        if (engine === "match") {
+          const map = result as EvidenceMap;
+          map.matches = [...map.matches].sort((a, b) => a.rank - b.rank).slice(0, 4);
+        }
+        attempts.push(await usage);
+      } catch (err) {
+        const failure = diagnose("generation", err);
+        const invalid = failure.code === "unavailable" && NoObjectGeneratedError.isInstance(err);
+        attempts.push(invalid ? err.usage ?? await usage : undefined);
+        if (invalid && pass === 0 && err.finishReason !== "content-filter") {
+          await onEvent({ type: "engine.start", engine });
+          continue;
+        }
+        const message = engineLabel(engine) + " — " + (invalid
+          ? "The response did not match the required format. Review the input and retry."
+          : failure.message);
+        console.warn("[pursuit] stage failed", {
+          engine, operation: failure.operation, code: invalid ? "format" : failure.code,
+        });
+        await onEvent({ type: "engine.error", engine, error: message, stats: stageStats(model, started, attempts) });
+        throw new Error(message);
       }
-      const result = scrubCitationTokens(await stream.object) as T;
       await onEvent({ type: "engine.done", engine, result });
-      await onEvent({ type: "engine.sources", engine, sources });
+      await onEvent({ type: "engine.sources", engine, sources, stats: stageStats(model, started, attempts) });
       return result;
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      await onEvent({ type: "engine.error", engine, error: message });
-      throw err;
     }
   };
 
@@ -111,13 +150,20 @@ export async function orchestrate(
     runUnderstand(base),
   );
 
-  // 2) Strategize + Match in parallel
-  const [strategize, match] = await Promise.all([
+  // 2) Strategize + Match in parallel. allSettled (not all) so a failure in
+  // one engine does not abandon the other mid-stream: the survivor still
+  // completes, is cached, and a refresh resumes with only the failed engine
+  // left to run.
+  const [strategizeSettled, matchSettled] = await Promise.allSettled([
     runOne<WinStrategy>("strategize", () =>
       runStrategize({ ...base, understand }),
     ),
     runOne<EvidenceMap>("match", () => runMatch({ ...base, understand })),
   ]);
+  if (strategizeSettled.status === "rejected") throw strategizeSettled.reason;
+  if (matchSettled.status === "rejected") throw matchSettled.reason;
+  const strategize = strategizeSettled.value;
+  const match = matchSettled.value;
 
   // 3) Design
   const design = await runOne<SolutionBlueprint>("design", () =>
@@ -135,6 +181,10 @@ export async function orchestrate(
 }
 
 export type OrchestrateResults = Awaited<ReturnType<typeof orchestrate>>;
+
+function engineLabel(engine: EngineName): string {
+  return engine.charAt(0).toUpperCase() + engine.slice(1);
+}
 
 /**
  * Strip internal [C#] citation tokens from every string in the engine output

@@ -3,6 +3,7 @@ import { gateway } from "@ai-sdk/gateway";
 import type { z } from "zod";
 import type { ParsedRfp } from "@/lib/rfp/parse";
 import { truncateForContext } from "@/lib/rfp/parse";
+import { eligibleHits } from "./evidence";
 import { retrieve, formatContext } from "@/lib/armory/retrieve";
 import type { RetrieveHit } from "@/lib/armory/types";
 import {
@@ -32,6 +33,7 @@ import {
   type ProposalDraft,
 } from "./schemas";
 
+import { CONTEXT_LIMIT } from "./metrics";
 import { pursuitModel } from "./model";
 
 export type EngineName =
@@ -76,7 +78,7 @@ async function cachedRetrieve(
   if (pursuitId) {
     const cached = await loadEngineRetrieval<RetrieveHit[]>(pursuitId, engine);
     if (cached && Array.isArray(cached) && cached.length > 0) {
-      return cached;
+      return eligibleHits(cached);
     }
   }
   const hits = await retrieve(query, opts);
@@ -86,7 +88,7 @@ async function cachedRetrieve(
       console.error("[cachedRetrieve.save] failed", err),
     );
   }
-  return hits;
+  return eligibleHits(hits);
 }
 
 /**
@@ -253,12 +255,12 @@ function sourcesFromHits(hits: RetrieveHit[]): EngineSource[] {
 function rfpBlock(rfp: ParsedRfp, opportunityName?: string, clientName?: string) {
   return [
     `OPPORTUNITY: ${opportunityName ?? "(unnamed)"}`,
-    `CLIENT (raw — anonymize in outputs): ${clientName ?? "(not provided)"}`,
+    `CURRENT BUYER (may be named): ${clientName ?? "(not provided)"}`,
     `REQUEST FILE: ${rfp.fileName}`,
     `JURISDICTION GUESS: ${rfp.jurisdiction}`,
     "",
     "CLIENT REQUEST TEXT (may be an RFP, RFI, RFQ, questionnaire, SOW, or informal request; may be truncated):",
-    truncateForContext(rfp, 70_000),
+    truncateForContext(rfp, CONTEXT_LIMIT),
   ].join("\n");
 }
 

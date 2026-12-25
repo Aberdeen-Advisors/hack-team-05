@@ -1,7 +1,6 @@
 "use client";
 
 import {
-  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -16,6 +15,16 @@ import { useEditing } from "@/lib/editing/context";
  * calls updateEngine(...) from the editing context, which handles debounced
  * save.
  */
+
+// Keep a draft only for the prop value it was typed against. When upstream
+// changes, discard the old draft before committing the new field to the DOM.
+function useFieldDraft(value: string | undefined) {
+  const [draft, setDraft] = useState<{ source?: string; text: string } | null>(null);
+  if (draft && draft.source !== value) {
+    setDraft(null);
+  }
+  return [draft?.text ?? value ?? "", (text: string) => setDraft({ source: value, text })] as const;
+}
 
 type BaseProps = {
   value?: string;
@@ -39,13 +48,7 @@ export function Editable({
   as = "span",
 }: BaseProps & { as?: "span" | "p" | "h3" | "h4" }) {
   const { editMode } = useEditing();
-  const [local, setLocal] = useState(value ?? "");
-
-  // Track upstream changes (e.g., streamed deltas landing while the field is
-  // not focused).
-  useEffect(() => {
-    setLocal(value ?? "");
-  }, [value]);
+  const [local, setLocal] = useFieldDraft(value);
 
   if (!editMode) {
     const displayed = value ?? "";
@@ -105,12 +108,8 @@ export function EditableParagraph({
   minRows = 3,
 }: BaseProps & { minRows?: number }) {
   const { editMode } = useEditing();
-  const [local, setLocal] = useState(value ?? "");
+  const [local, setLocal] = useFieldDraft(value);
   const ref = useRef<HTMLTextAreaElement>(null);
-
-  useEffect(() => {
-    setLocal(value ?? "");
-  }, [value]);
 
   // Auto-grow to content height.
   useLayoutEffect(() => {
