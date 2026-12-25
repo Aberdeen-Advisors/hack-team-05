@@ -76,7 +76,7 @@ async function cachedRetrieve(
   opts: Parameters<typeof retrieve>[1],
 ): Promise<RetrieveHit[]> {
   // PostgreSQL pursuits never use the shared prototype cache or unfiltered Armory.
-  if (process.env.PURSUIT_DATABASE_URL !== undefined) return [];
+  if (process.env.PURSUIT_DATABASE_URL !== undefined || process.env.PURSUIT_NAMESPACE !== undefined) return [];
   if (pursuitId) {
     const cached = await loadEngineRetrieval<RetrieveHit[]>(pursuitId, engine);
     if (cached && Array.isArray(cached) && cached.length > 0) {

@@ -3,11 +3,13 @@ import { opportunityBriefSchema, winStrategySchema, evidenceMapSchema,
   solutionBlueprintSchema, proposalDraftSchema } from "../engines/schemas";
 import { z } from "zod";
 import { canAccessPursuit, type AccessRequest } from "../auth/pursuit-access";
-import type { Pool, PoolClient } from "pg";
+import type { Pool, QueryResult } from "pg";
+import { scopeFor, type Namespace } from "./namespace";
 import type { CachedResults, PursuitRecord } from "./store";
 import type { StageStats } from "../engines/metrics";
 import { validId, type Pilot } from "../auth/policy";
 
+type ScopedClient = { query(sql: string, values?: unknown[]): Promise<QueryResult> };
 const stages = ["understand", "strategize", "match", "design", "create"] as const;
 // The orchestrator strips internal evidence arrays before saving strategy results.
 const strategyEdit = winStrategySchema.extend({
@@ -47,27 +49,35 @@ export type StageCommit = {
 // Server only. Supply a restricted runtime pool and a server-validated identity.
 // This adapter never chooses a backend from environment variables or retries
 // against the prototype store.
-export function postgresForPilot(pool: Pool, pilot: Pilot) {
+export function postgresForPilot(pool: Pool, pilot: Pilot, target: Namespace = "standalone") {
   if (!Number.isFinite(pilot.until) || pilot.until <= Date.now()) throw Error("Pilot session expired");
-  return new PostgresPursuitStore(pool, pilot.owner, pilot.until);
+  return new PostgresPursuitStore(pool, pilot.owner, pilot.until, scopeFor(target));
 }
 
 class PostgresPursuitStore {
-  constructor(private readonly pool: Pool, private readonly subject: string, private readonly until: number) {
+  constructor(private readonly pool: Pool, private readonly subject: string, private readonly until: number,
+    private readonly scope: ReturnType<typeof scopeFor>) {
     const ids = subject.split(":");
     if (ids.length !== 2 || !ids.every(validId)) throw Error("Invalid pilot identity");
   }
 
-  private async transaction<T>(operation: (db: PoolClient) => Promise<T>): Promise<T> {
+  private async transaction<T>(operation: (db: ScopedClient) => Promise<T>): Promise<T> {
     if (this.until <= Date.now()) throw Error("Pilot session expired");
-    const db = await this.pool.connect();
+    const connection = await this.pool.connect();
+    const db: ScopedClient = {
+      query: (sql, values) => connection.query(this.scope.sql(sql), values),
+    };
     let discard = false;
     try {
       await db.query("begin");
       const guard = await db.query(
         `select set_config('pursuit.subject', $1, true),
            row_security_active('pursuit.pursuits') and
-           pg_has_role(current_user, 'pursuit_runtime', 'usage') as restricted`, [this.subject]);
+           pg_has_role(current_user, 'pursuit_runtime', 'usage') and
+           ($2::text is null or (current_user = $2 and session_user = $2 and
+             not exists(select from pg_roles where rolname=current_user
+               and (rolsuper or rolbypassrls or rolcreaterole or rolcreatedb)))) as restricted`,
+        [this.subject, this.scope.login]);
       if (!guard.rows[0]?.restricted) throw Error("A restricted pursuit database role is required");
       const result = await operation(db);
       if (this.until <= Date.now()) throw Error("Pilot session expired");
@@ -77,12 +87,12 @@ class PostgresPursuitStore {
       try { await db.query("rollback"); } catch { discard = true; }
       throw error;
     } finally {
-      db.release(discard);
+      connection.release(discard);
     }
   }
 
   private async access<T>(id: string, action: AccessRequest["action"],
-    operation: (db: PoolClient) => Promise<T>, sectionId?: string): Promise<T> {
+    operation: (db: ScopedClient) => Promise<T>, sectionId?: string): Promise<T> {
     return this.transaction(async db => {
       await db.query("select pg_advisory_xact_lock(hashtextextended($1::uuid::text,0))", [id]);
       const pilot = { owner: this.subject, until: this.until, admin: false };
@@ -184,7 +194,7 @@ class PostgresPursuitStore {
     });
   }
 
-  private async latest(db: PoolClient, id: string) {
+  private async latest(db: ScopedClient, id: string) {
     const { rows } = await db.query(
       `select r.id,b.id as snapshot_id,s.section_key as engine,s.revision,s.content as result,
          (select u.stats from pursuit.stage_attempts a
@@ -358,7 +368,7 @@ class PostgresPursuitStore {
     });
   }
 
-  private async readPursuit(db: PoolClient, id: string): Promise<PursuitRecord | null> {
+  private async readPursuit(db: ScopedClient, id: string): Promise<PursuitRecord | null> {
     const { rows } = await db.query(
       `select p.id,p.created_at,p.opportunity_name,p.client_name,i.rfp
        from pursuit.pursuits p join pursuit.inputs i on i.pursuit_id=p.id

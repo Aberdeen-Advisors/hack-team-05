@@ -1,15 +1,19 @@
+import { previewConnection } from "./preview-tls";
 import { Pool } from "pg";
 import type { Pilot } from "../auth/policy";
+import { namespace } from "./namespace";
 import { postgresForPilot } from "./postgres";
 
 let pool: Pool | undefined;
-export const relational = () => process.env.PURSUIT_DATABASE_URL !== undefined;
+export const relational = () => process.env.PURSUIT_DATABASE_URL !== undefined || process.env.PURSUIT_NAMESPACE !== undefined;
 
 export function repository(pilot: Pilot) {
   const url = process.env.PURSUIT_DATABASE_URL;
   if (!url || !/^postgres(ql)?:\/\//.test(url)) throw Error("Database unavailable");
-  pool ??= new Pool({ connectionString: url, max: 5, connectionTimeoutMillis: 5000 });
-  return postgresForPilot(pool, pilot);
+  const target = namespace(process.env.PURSUIT_NAMESPACE, process.env.VERCEL_ENV);
+  const connection = target === "preview" ? previewConnection(url) : { connectionString: url };
+  pool ??= new Pool({ ...connection, max: 5, connectionTimeoutMillis: 5000 });
+  return postgresForPilot(pool, pilot, target);
 }
 
 type Store = ReturnType<typeof repository>;
