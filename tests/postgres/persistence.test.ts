@@ -1,0 +1,873 @@
+import { after, before, test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { randomUUID, randomInt } from "node:crypto";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Pool } from "pg";
+import { postgresForPilot } from "../../lib/pursuit/store";
+
+function storeFor(db: Pool, owner: string) {
+  return postgresForPilot(db, { owner, admin: false, until: Date.now() + 60000 });
+}
+
+// This suite accepts only a binary directory, never a database URL.
+const bin = process.env.PURSUIT_TEST_PG_BIN;
+if (!bin) throw Error("Set PURSUIT_TEST_PG_BIN to a local PostgreSQL bin directory");
+const root = mkdtempSync(join(process.env.PURSUIT_TEST_TEMP || tmpdir(), "pursuit-pg-"));
+let data = join(root, "data");
+const config = {
+  host: "127.0.0.1", port: randomInt(49152, 65000), database: "postgres",
+  user: "fixture_admin", password: randomUUID(), ssl: false, connectionTimeoutMillis: 3000,
+};
+let admin = new Pool(config);
+let running = false;
+function pgctl(...args: string[]) {
+  execFileSync(join(bin!, "pg_ctl"), ["-D", data, "-w", "-t", "20", ...args],
+    { windowsHide: true, stdio: "ignore" });
+}
+function start() {
+  pgctl("-o", "-h 127.0.0.1 -p " + config.port, "-l", join(root, "pg.log"), "start");
+  running = true;
+}
+function stop() {
+  pgctl("stop", "-m", "fast");
+  running = false;
+}
+before(() => {
+  const pw = join(root, "init.pw");
+  writeFileSync(pw, config.password + "\n", { mode: 0o600 });
+  execFileSync(join(bin!, "initdb"), ["-D", data, "-U", config.user, "-A", "scram-sha-256",
+    "--pwfile=" + pw, "--no-locale", "-E", "UTF8"], { windowsHide: true });
+  rmSync(pw);
+  start();
+});
+after(async () => {
+  await (await import("../../lib/pursuit/runtime")).closeRepository();
+  await pool.end();
+  await admin.end();
+  if (running) stop();
+  // Only the fresh directory returned by mkdtempSync belongs to this test.
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("upgrade keeps Batch C content and transaction rollback returns the original working copy", async () => {
+  const client = await admin.connect();
+  const id = randomUUID(), run = randomUUID();
+  const sql = (name: string) => readFileSync("supabase/migrations/20261223000"+name+".sql","utf8");
+  try {
+    await client.query("begin");
+    await client.query(sql("1_pursuit_state"));
+    await client.query(sql("2_team"));
+    await client.query("insert into pursuit.pilots values ($1,true)",[alice]);
+    await client.query("insert into pursuit.pursuits(id,owner_id,created_at) values ($1,$2,now())",[id,alice]);
+    await client.query("insert into pursuit.inputs values ($1,1,'{}')",[id]);
+    await client.query("insert into pursuit.runs(pursuit_id,id,input_version) values ($1,$2,1)",[id,run]);
+    await client.query(`insert into pursuit.stage_attempts(pursuit_id,run_id,command_id,engine,result,sources)
+      values ($1,$2,$3,'design','{"v":1}','[]')`,[id,run,randomUUID()]);
+    await client.query(`insert into pursuit.working_copy values ($1,1,'{"v":2}')`,[id]);
+    await client.query("savepoint before_upgrade");
+    await client.query(sql("3_revisions"));
+    const { rows } = await client.query("select content,author from pursuit.sections order by revision");
+    assert.deepEqual(rows,[{content:{v:1},author:null},{content:{v:2},author:null}]);
+    assert.equal((await client.query("select from pursuit.snapshots")).rowCount,2);
+    await client.query("savepoint before_audit");
+    await client.query(readFileSync("supabase/migrations/202612250004_audit.sql","utf8"));
+    await client.query("rollback to before_audit");
+    assert.equal((await client.query("select to_regprocedure('pursuit.confirm_checkpoint(uuid,uuid,uuid,integer,uuid,uuid)') as f")).rows[0].f,null);
+    assert.deepEqual((await client.query("select content,author from pursuit.sections order by revision")).rows,rows);
+    await client.query("rollback to before_upgrade");
+    assert.deepEqual((await client.query("select content from pursuit.working_copy")).rows[0].content,{v:2});
+    assert.equal((await client.query("select from pursuit.sections")).rowCount,0);
+  } finally {
+    await client.query("rollback");
+    client.release();
+  }
+});
+
+test("initialize an empty database with the private workflow schema", async () => {
+  const sql = readFileSync("supabase/migrations/202612230001_pursuit_state.sql", "utf8");
+  const client = await admin.connect();
+  try {
+    await client.query("begin");
+    await client.query(sql);
+    await client.query("rollback");
+    assert.equal((await client.query("select to_regclass('pursuit.pursuits') as t")).rows[0].t, null);
+  } finally {
+    client.release();
+  }
+  const { migratePursuit } = await import("../../scripts/pursuit-migrate");
+  assert.equal(await migratePursuit(admin), 4);
+  const result = await admin.query("select count(*)::int as n from pursuit.pursuits");
+  assert.equal(result.rows[0].n, 0);
+  console.log("PostgreSQL", (await admin.query("show server_version")).rows[0].server_version);
+});
+
+test("runtime role is restricted, without access to another pilot's pursuit", async () => {
+  const client = await admin.connect();
+  try {
+    await client.query("begin");
+    await client.query("set local role pursuit_runtime");
+    const access = await client.query("select * from pursuit.pursuits");
+    assert.equal(access.rowCount, 0);
+  } finally {
+    await client.query("rollback");
+    client.release();
+  }
+});
+
+const alice = "11111111-1111-4111-8111-111111111111:22222222-2222-4222-8222-222222222222";
+const bob = "11111111-1111-4111-8111-111111111111:33333333-3333-4333-8333-333333333333";
+const fixture = {
+  id: randomUUID(), createdAt: "2026-12-23T12:00:00.000Z", opportunityName: "Synthetic",
+  rfp: {
+    fileName: "synthetic.txt", fullText: "Synthetic scope", charCount: 15,
+    sections: { requirements: "Scope", evaluationCriteria: "", timeline: "", termsAndConditions: "" },
+    jurisdiction: "private" as const,
+  },
+};
+const appConfig = { ...config, user: "fixture_app", password: randomUUID() };
+let pool = new Pool(appConfig);
+
+
+test("create, replay and read an immutable first input with a non-owner database login", async () => {
+  await admin.query("insert into pursuit.pilots values ($1,true),($2,true)", [alice,bob]);
+  await admin.query(`create role fixture_app login password '${appConfig.password}' in role pursuit_runtime`);
+
+  const store = storeFor(pool, alice);
+  assert.equal(await store.loadPursuit(fixture.id), null);
+  await store.savePursuit(fixture);
+  await store.savePursuit(fixture);
+  assert.deepEqual(await store.loadPursuit(fixture.id), fixture);
+  assert.equal((await admin.query("select * from pursuit.inputs")).rowCount, 1);
+  assert.equal(await storeFor(pool, bob).loadPursuit(fixture.id), null);
+  await assert.rejects(store.savePursuit({ ...fixture, clientName: "changed" }), /conflict/i);
+});
+
+test("a repeated stage command commits one result, sources and usage together", async () => {
+
+  const store = storeFor(pool, alice);
+  const command = {
+    runId: randomUUID(), commandId: randomUUID(), inputVersion: 1, baseRevision: 0, engine: "design" as const,
+    result: { approach: "x".repeat(70000) }, sources: [{ docName: "Synthetic" }],
+    stats: { model: "fake", method: "test", started: 1, elapsedMs: 10, retries: 0,
+      input: 1, output: 2, read: 0, written: 0, missing: false, cost: null },
+  };
+  await Promise.all([store.saveStage(fixture.id, command), store.saveStage(fixture.id, command)]);
+  const result = await store.loadCachedResults(fixture.id, command.runId);
+  assert.deepEqual(result?.design, command.result);
+  assert.deepEqual(result?.sources?.design, command.sources);
+  assert.deepEqual(result?.stats?.design, command.stats);
+  await assert.rejects(store.saveStage(fixture.id, { ...command, result: {} }), /conflict/i);
+  assert.equal((await admin.query("select * from pursuit.stage_attempts")).rowCount, 1);
+  assert.equal(await storeFor(pool, bob).loadCachedResults(fixture.id, command.runId), null);
+});
+
+test("a late usage constraint failure rolls back the run and its stage", async () => {
+
+  const store = storeFor(pool, alice);
+  const runId = randomUUID();
+  await assert.rejects(store.saveStage(fixture.id, {
+    runId, inputVersion: 1, baseRevision: 0, commandId: randomUUID(), engine: "match", result: {}, sources: [],
+    stats: { model: "fake", method: "test", started: 1, elapsedMs: 10, retries: 0,
+      input: -1, output: 2, read: 0, written: 0, missing: false, cost: null },
+  }), { code: "23514" });
+  assert.equal(await store.loadCachedResults(fixture.id, runId), null);
+  assert.equal((await admin.query("select * from pursuit.stage_attempts where run_id=$1", [runId])).rowCount, 0);
+});
+
+test("all relational contracts exist with row security and no direct public access", async () => {
+  const tables = await admin.query(`select c.relname from pg_class c join pg_namespace n on n.oid=c.relnamespace
+    where n.nspname='pursuit' and c.relkind='r' and c.relrowsecurity
+    and not has_table_privilege('public',c.oid,'select')`);
+  const names = new Set(tables.rows.map(row => row.relname));
+  for (const name of ["pilots","pursuits","members","inputs","runs","stage_attempts","usage",
+    "assignments","comments","requirements","sources","claims","selections","sections","snapshots",
+    "artifacts","findings","approvals","audit"]) assert.ok(names.has(name), name);
+});
+
+test("migrations replay without data loss and reject changed history", async () => {
+  const { migratePursuit } = await import("../../scripts/pursuit-migrate");
+  assert.equal(await migratePursuit(admin), 0);
+  const { rows } = await admin.query("select digest from pursuit_history.migrations order by file");
+  try {
+    await admin.query("update pursuit_history.migrations set digest='changed' where file='202612230001_pursuit_state.sql'");
+    await assert.rejects(migratePursuit(admin), /history mismatch/i);
+  } finally {
+    await admin.query("update pursuit_history.migrations set digest=$1 where file='202612230001_pursuit_state.sql'", [rows[0].digest]);
+  }
+  const result = await admin.query("select count(*)::int as n from pursuit.inputs");
+  assert.equal(result.rows[0].n, 1);
+});
+
+test("refuse a privileged connection even if the caller supplies a valid subject", async () => {
+
+  await assert.rejects(storeFor(admin, bob).loadPursuit(fixture.id), /restricted/i);
+});
+
+test("a failed database operation is distinct from a missing pursuit", async () => {
+
+  const closed = new Pool(appConfig);
+  await closed.end();
+  await assert.rejects(storeFor(closed, alice).loadPursuit(fixture.id), /pool/i);
+});
+
+test("cross-pursuit writes, self-enrolment, revoked reads and direct unscoped reads are denied", async () => {
+
+  const second = storeFor(pool, bob);
+  const next = { ...fixture, id: randomUUID() };
+  await second.savePursuit(next);
+  assert.equal((await pool.query("select * from pursuit.pursuits")).rowCount, 0);
+  await assert.rejects(pool.query(
+    "insert into pursuit.members(pursuit_id,subject,role) values ($1,$2,'owner')",
+    [fixture.id,bob]), { code: "42501" });
+  await assert.rejects(second.saveStage(fixture.id, {
+    runId: randomUUID(), commandId: randomUUID(), inputVersion: 1, baseRevision: 0,
+    engine: "design", result: {}, sources: [],
+  }), { code: "42501" });
+  await assert.rejects(admin.query(
+    "insert into pursuit.assignments(pursuit_id,section_key,subject) values ($1,'scope',$2)",
+    [fixture.id,bob]), { code: "23503" });
+  await admin.query("update pursuit.members set active=false where pursuit_id=$1", [next.id]);
+  assert.equal(await second.loadPursuit(next.id), null);
+  await admin.query("update pursuit.pilots set active=false where subject=$1", [bob]);
+  await assert.rejects(second.savePursuit({ ...next, id: randomUUID() }), { code: "42501" });
+});
+
+test("a failed input insert leaves neither a pursuit nor an owner membership", async () => {
+
+  const id = randomUUID();
+  await assert.rejects(storeFor(pool, alice).savePursuit({
+    ...fixture, id, rfp: null as unknown as typeof fixture.rfp,
+  }), { code: "23514" });
+  for (const query of ["select from pursuit.pursuits where id=$1",
+    "select from pursuit.members where pursuit_id=$1"]) {
+    assert.equal((await admin.query(query, [id])).rowCount, 0);
+  }
+});
+
+test("restart and isolated cold restore retain state and access boundaries", async () => {
+
+  const { rows } = await admin.query("select run_id as id from pursuit.stage_attempts where pursuit_id=$1 and engine='design' order by attempt_id limit 1", [fixture.id]);
+  const runId = rows[0].id;
+  const backup = join(root, "backup");
+  const later = { ...fixture, id: randomUUID() };
+  async function check() {
+    const store = storeFor(pool, alice);
+    assert.deepEqual(await store.loadPursuit(fixture.id), fixture);
+    const snapshot = await store.loadCachedResults(fixture.id, runId);
+    assert.deepEqual(snapshot?.design, { approach: "x".repeat(70000) });
+    assert.equal(snapshot?.stats?.design.cost, null);
+    assert.equal(await storeFor(pool, bob).loadPursuit(fixture.id), null);
+  }
+  await Promise.all([pool.end(), admin.end()]);
+  stop();
+  cpSync(data, backup, { recursive: true });
+  start();
+  admin = new Pool(config);
+  pool = new Pool(appConfig);
+  await check();
+  await storeFor(pool, alice).savePursuit(later);
+  await Promise.all([pool.end(), admin.end()]);
+  stop();
+  data = join(root, "restored");
+  cpSync(backup, data, { recursive: true });
+  start();
+  admin = new Pool(config);
+  pool = new Pool(appConfig);
+  await check();
+  assert.equal(await storeFor(pool, alice).loadPursuit(later.id), null);
+});
+
+test("repository boundary rejects expired pilots and keeps completed and partial runs separate", async () => {
+
+  const pilot = { owner: alice, admin: false, until: Date.now() + 60000 };
+  assert.throws(() => postgresForPilot(pool, { ...pilot, until: 0 }), /expired/i);
+  const store = postgresForPilot(pool, pilot);
+  const runId = randomUUID();
+  const stages = ["understand", "strategize", "match", "design", "create"] as const;
+  for (const engine of stages) {
+    await store.saveStage(fixture.id, {
+      runId, inputVersion: 1, baseRevision: 0, commandId: randomUUID(), engine, result: { engine }, sources: [],
+    });
+    const current = await store.loadCachedResults(fixture.id, runId);
+    assert.equal(current?.runDone, engine === "create");
+  }
+  const next = randomUUID();
+  await store.saveStage(fixture.id, {
+    runId: next, inputVersion: 1, baseRevision: 0, commandId: randomUUID(), engine: "understand",
+    result: { message: "rerun" }, sources: [],
+  });
+  assert.deepEqual(await store.loadCachedResults(fixture.id, next), {
+    understand: { message: "rerun" }, sources: { understand: [] }, runDone: false,
+  });
+  assert.equal((await store.loadCachedResults(fixture.id, runId))?.runDone, true);
+});
+
+const shared = { ...fixture, id: randomUUID() };
+const member = () => alice.split(":")[0] + ":" + randomUUID();
+const writer = member(), reader = member();
+test("only the owner can invite active tenant pilots and assign dated work", async () => {
+  const owner = storeFor(pool, alice);
+  await admin.query("insert into pursuit.pilots values ($1,true),($2,true)", [writer, reader]);
+  await owner.savePursuit(shared);
+  const id = shared.id;
+  const invite = { kind: "contributor", target: writer } as const;
+  await assert.rejects(owner.manage(id, { ...invite, target: bob }));
+  await owner.manage(id, invite);
+  await owner.manage(id, { kind: "reviewer", target: reader });
+  const due = "2027-01-02T00:00:00.000Z";
+  const work = { kind: "assign", target: writer, section: "design", due } as const;
+  await assert.rejects(storeFor(pool, writer).manage(id, work));
+  await assert.rejects(owner.manage(id, { ...work, target: reader }));
+  await owner.manage(id, work);
+  const team = await storeFor(pool, reader).team(id);
+  assert.equal(team.members.length, 3);
+  assert.equal(team.assignments[0].due_at.toISOString(), due);
+  await assert.rejects(storeFor(pool, writer).team(fixture.id));
+  assert.equal((await admin.query("select action from pursuit.audit where pursuit_id=$1 and action in ('contributor','reviewer','assign')", [id])).rowCount, 3);
+});
+
+test("transfer preserves a single owner and removal clears access and assignments", async () => {
+  const id = shared.id;
+  const owner = storeFor(pool, alice), author = storeFor(pool, writer);
+  await assert.rejects(owner.manage(id, { kind: "remove", target: alice }));
+  await assert.rejects(owner.manage(id, { kind: "transfer", target: member() }));
+  const results = await Promise.allSettled([reader, writer].map(target =>
+    owner.manage(id, { kind: "transfer", target })));
+  assert.equal(results.filter(x => x.status === "fulfilled").length, 1);
+  const owners = (await owner.team(id)).members.filter(m => m.role === "owner");
+  assert.equal(owners.length, 1);
+  await storeFor(pool, owners[0].subject).manage(id, { kind: "transfer", target: alice });
+  await owner.manage(id, { kind: "remove", target: writer });
+  await assert.rejects(author.team(id));
+  assert.equal(await author.loadPursuit(id), null);
+  await owner.manage(id, { kind: "contributor", target: writer });
+  assert.deepEqual((await author.team(id)).assignments, []);
+});
+
+import { scenarios } from "../sprint0/fixtures";
+const runId = randomUUID();
+test("reviewers comment, contributors edit only assigned results and demotion clears assignments", async () => {
+  const id = shared.id;
+  const owner = storeFor(pool, alice), author = storeFor(pool, writer), reviewer = storeFor(pool, reader);
+  const data = scenarios[0].results;
+  for (const engine of ["understand","strategize","match","design","create"] as const) {
+    await owner.saveStage(id, { runId, inputVersion: 1, baseRevision: 0, commandId: randomUUID(), engine,
+      result: engine === "strategize" || engine === "create" ? {} : data[engine],
+      sources: [{ docName: "private source" }] });
+  }
+  await reviewer.comment(id, "Please verify");
+  assert.equal((await author.team(id)).comments[0].author, reader);
+  const patch = { engine: "design", baseRevision: 1, result: { ...data.design, approach: "Revised" } };
+  await assert.rejects(author.edit(id, patch));
+  await assert.rejects(reviewer.edit(id, patch));
+  const work = { kind: "assign", target: writer, section: "design", due: "2027-02-01T00:00:00Z" } as const;
+  await owner.manage(id, work);
+  await author.edit(id, patch);
+  assert.deepEqual((await reviewer.current(id)).results.design, patch.result);
+  await assert.rejects(author.edit(id, { engine: "match", baseRevision: 1, result: data.match }));
+  await owner.manage(id, { kind: "reviewer", target: writer });
+  await assert.rejects(author.edit(id, patch));
+  await owner.manage(id, { kind: "contributor", target: writer });
+  await assert.rejects(author.edit(id, patch));
+});
+
+let acting = reader;
+const context = (id = shared.id) => ({ params: Promise.resolve({ id }) });
+const request = (body?: unknown) => new Request("http://localhost/", body ? {
+  method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" },
+} : {});
+test("live routes reject unrelated administrators and stop an open stream on removal", async () => {
+  process.env.PURSUIT_DATABASE_URL =
+    `postgres://fixture_app:${appConfig.password}@127.0.0.1:${config.port}/postgres?sslmode=disable`;
+  // Replace only the identity provider in the isolated Node test process.
+  const key = require.resolve("../../lib/auth/server");
+  await import("../../lib/auth/server");
+  require.cache[key]!.exports = { currentPilot: async () =>
+    acting ? { owner: acting, until: Date.now()+60000, admin: true } : null };
+  const team = await import("../../app/api/pursuit/[id]/team/route");
+  const results = await import("../../app/api/pursuit/[id]/results/route");
+  const stream = await import("../../app/api/analyze/[id]/stream/route");
+  assert.equal((await team.GET(request(), context())).status, 200);
+  const denied = await results.GET(request(), context(fixture.id));
+  assert.equal(denied.status, 404);
+  assert.equal(await denied.text(), await (await results.GET(request(), context(randomUUID()))).text());
+  assert.equal((await results.PATCH(request({ engine: "design", baseRevision: 2, result: scenarios[0].results.design }), context())).status, 404);
+  const response = await stream.GET(request(), context());
+  assert.equal(response.status, 200);
+  const events = response.body!.getReader();
+  assert.match(new TextDecoder().decode((await events.read()).value), /engine.done/);
+  acting = alice;
+  assert.equal((await team.POST(request({ kind: "remove", target: reader }), context())).status, 200);
+  acting = reader;
+  assert.equal((await events.read()).done, true);
+  assert.equal((await stream.GET(request(), context())).status, 404);
+  assert.equal((await results.GET(request(), context())).status, 404);
+  acting = "";
+  assert.equal((await team.GET(request(), context())).status, 401);
+  acting = alice;
+  assert.equal((await team.POST(request({ kind: "reviewer", target: reader }), context())).status, 200);
+});
+
+test("source verification requires both membership and per-version eligibility", async () => {
+  const id = shared.id, reviewer = storeFor(pool, reader);
+  await admin.query("insert into pursuit.sources values ($1,'paper','v1'),($1,'paper','v2')", [id]);
+  assert.deepEqual(await reviewer.evidence(id, "paper"), []);
+  await admin.query("insert into pursuit.source_access values ($1,'paper','v2',$2)", [id, reader]);
+  const search = await import("../../app/api/armory/search/route");
+  const query = () => search.GET(new Request("http://localhost/?pursuitId="+id+"&q=paper"));
+  acting = reader;
+  assert.deepEqual((await (await query()).json()).hits, [{ source_id: "paper", version: "v2" }]);
+  assert.deepEqual(await storeFor(pool, alice).evidence(id, "paper"), []);
+  assert.doesNotMatch(JSON.stringify(await reviewer.current(id)), /private source/);
+  await storeFor(pool, alice).manage(id, { kind: "remove", target: reader });
+  assert.equal((await query()).status, 404);
+  await storeFor(pool, alice).manage(id, { kind: "reviewer", target: reader });
+  assert.deepEqual(await reviewer.evidence(id, "paper"), []);
+});
+
+test("Word and deck require current server version, draft authority and no substituted content", async () => {
+  const id = shared.id;
+  const owner = storeFor(pool, alice);
+  const version = (await owner.current(id)).version;
+  const args = { pursuitId: id, version, mode: "internal" };
+  for (const route of [await import("../../app/api/export/docx/route"), await import("../../app/api/export/pptx/route")]) {
+    acting = reader;
+    assert.equal((await route.POST(request(args))).status, 404);
+    acting = writer;
+    assert.equal((await route.POST(request({ ...args, mode: "client" }))).status, 404);
+    assert.equal((await route.POST(request({ ...args, results: {} }))).status, 404);
+    assert.equal((await route.POST(request({ ...args, pursuitId: fixture.id }))).status, 404);
+    const file = await route.POST(request(args));
+    assert.equal(file.status, 200);
+    assert.match(file.headers.get("cache-control")!, /no-store/);
+    assert.equal(Buffer.from(await file.arrayBuffer()).subarray(0,2).toString(), "PK");
+  }
+  acting = alice;
+  await owner.edit(id, { engine: "design", baseRevision: 2, result: scenarios[0].results.design });
+  const doc = await import("../../app/api/export/docx/route");
+  assert.equal((await doc.POST(request(args))).status, 404);
+  const updated = { ...args, mode: "client", version: (await owner.current(id)).version };
+  assert.equal((await doc.POST(request(updated))).status, 200);
+});
+
+test("workspace supplies current capabilities and withholds data after pilot deactivation", async () => {
+  const owner = storeFor(pool, alice), author = storeFor(pool, writer);
+  await owner.manage(shared.id, { kind: "assign", target: writer, section: "design", due: "2027-01-02T00:00:00Z" });
+  const page = await author.workspace(shared.id);
+  assert.equal(page.pursuit.id, shared.id);
+  assert.deepEqual(page.access, { role: "contributor", sections: ["design"] });
+  await assert.rejects(author.workspace(fixture.id));
+  const { download } = await import("../../lib/pursuit/download");
+  const version = (await author.current(shared.id)).version;
+  await assert.rejects(download(author, request({ version, pursuitId: shared.id, mode: "internal" }),
+    "docx", async () => {
+      await admin.query("update pursuit.pilots set active=false where subject=$1", [writer]);
+      return Buffer.from("withheld");
+    }));
+  await assert.rejects(author.workspace(shared.id));
+  await admin.query("update pursuit.pilots set active=true where subject=$1", [writer]);
+});
+
+test("owner alone can request execution or reset, with no loss of the earlier run", async () => {
+  const { execute } = await import("../../lib/pursuit/execute");
+  const reset = await import("../../app/api/pursuit/[id]/reset/route");
+  const analyze = await import("../../app/api/analyze/route");
+  const upload = () => {
+    const data = new FormData();
+    data.set("file", new File(["Requirements: synthetic planning exercise. ".repeat(40)], "test.txt"));
+    return analyze.POST(new Request("http://localhost/", { method: "POST", body: data }));
+  };
+  acting = bob;
+  assert.equal((await upload()).status, 404);
+  acting = alice;
+  const { pursuitId } = await (await upload()).json();
+  const owner = storeFor(pool, alice);
+  assert.ok((await owner.loadPursuit(pursuitId))?.rfp.fullText.includes("synthetic"));
+  await owner.manage(pursuitId, { kind: "contributor", target: writer });
+  let starts = 0;
+  const fake: Parameters<typeof execute>[2] = async (_, emit) => {
+    starts++;
+    await emit({ type: "engine.done", engine: "design", result: scenarios[0].results.design });
+    await emit({ type: "engine.sources", engine: "design", sources: [] });
+  };
+  acting = writer;
+  await assert.rejects(execute(storeFor(pool, writer), pursuitId, fake));
+  assert.equal((await reset.POST(request({}), context(pursuitId))).status, 404);
+  assert.equal(starts, 0);
+  await execute(owner, pursuitId, fake);
+  assert.equal(starts, 1);
+  assert.ok((await owner.current(pursuitId)).results.design);
+  acting = alice;
+  assert.equal((await reset.POST(request({}), context())).status, 200);
+  assert.deepEqual((await owner.current(shared.id)).results, { runDone: false });
+  assert.ok((await owner.loadCachedResults(shared.id, runId))?.runDone);
+});
+
+test("assigned strategy edits use the scrubbed workspace shape and owners can withdraw just one task", async () => {
+  const owner = storeFor(pool, alice), author = storeFor(pool, writer);
+  const id = shared.id;
+  const angle = { summary: "Test", bullets: [{ headline: "Plan", body: "Verify" }] };
+  const result = { pointOfView: "Proposed", competitivePositioning: "Local",
+    winThemes: [{ title: "Theme", humanAngle: angle, technicalAngle: angle }], differentiators: [] };
+  await owner.saveStage(id, { runId: randomUUID(), inputVersion: 1, baseRevision: 0, commandId: randomUUID(),
+    engine: "strategize", result, sources: [] });
+  const task = { target: writer, section: "strategize" } as const;
+  await owner.manage(id, { ...task, kind: "assign", due: "2027-02-01T00:00:00Z" });
+  const patch = { engine: task.section, baseRevision: (await author.current(id)).revisions.strategize, result: { ...result, pointOfView: "Reviewed" } };
+  await author.edit(id, patch);
+  assert.deepEqual((await author.current(id)).results.strategize, patch.result);
+  await owner.manage(id, { ...task, kind: "unassign" });
+  await assert.rejects(author.edit(id, patch));
+  assert.deepEqual((await author.workspace(id)).access.sections, ["design"]);
+});
+
+const versioned = { ...fixture, id: randomUUID() };
+const design = scenarios[0].results.design;
+const stageRun = randomUUID();
+const generated = { engine: "design", result: design, runId: stageRun, inputVersion: 1, baseRevision: 0,
+  commandId: randomUUID(), sources: [] as unknown[] } as const;
+test("generated sections and human edits are attributed immutable revisions with frozen snapshots", async () => {
+  const store = storeFor(pool, alice), id = versioned.id;
+  await store.savePursuit(versioned);
+  await store.saveStage(id, generated);
+  await store.saveStage(id, generated);
+  const first = await store.current(id);
+  assert.equal(first.revisions.design, 1);
+  await store.edit(id, { engine: "design", result: { ...design, approach: "Second" }, baseRevision: 1 });
+  const next = await store.current(id);
+  assert.equal(next.revisions.design, 2);
+  assert.notEqual(first.snapshotId, next.snapshotId);
+  assert.deepEqual((await store.snapshot(id, first.snapshotId!)).design, design);
+  assert.deepEqual((await store.history(id, "design")).map(r => [r.revision,r.kind,r.author]),
+    [[2,"edit",alice],[1,"generated",alice]]);
+  await assert.rejects(pool.query("update pursuit.sections set revision=99"), { code: "42501" });
+  await assert.rejects(pool.query("delete from pursuit.snapshot_sections"), { code: "42501" });
+});
+
+test("independent edits succeed, overlapping edits retain both proposals and return HTTP 409", async () => {
+  const id = versioned.id, store = storeFor(pool, alice);
+  await store.saveStage(id, { ...generated, engine: "match", commandId: randomUUID(), result: scenarios[0].results.match });
+  const { PATCH } = await import("../../app/api/pursuit/[id]/results/route");
+  acting = alice;
+  const save = (approach: string) => PATCH(request({ engine: "design", baseRevision: 2,
+    result: { ...design, approach } }), context(id));
+  const [a,b,c] = await Promise.all([save("A"), save("B"), PATCH(request({ engine: "match", baseRevision: 1,
+    result: { matches: [], gaps: ["Verify"] } }), context(id))]);
+  assert.deepEqual([a.status,b.status].sort(), [200,409]);
+  assert.equal(c.status,200);
+  const conflict = await (a.status === 409 ? a : b).json();
+  assert.equal(conflict.currentRevision,3);
+  assert.equal(conflict.revision,4);
+  const history = await store.history(id, "design");
+  assert.equal(history[0].accepted,false);
+  assert.deepEqual(history.slice(0,2).map(r => r.content.approach).sort(), ["A","B"]);
+  assert.equal((await store.current(id)).revisions.design,3);
+  await assert.rejects(store.edit(id, { engine: "design", result: design }));
+  await assert.rejects(store.edit(id, { engine: "design", result: design, baseRevision: 999 }));
+});
+
+test("history supports explicit merge, authorized restore and stale approval detection", async () => {
+  const id = versioned.id, store = storeFor(pool, alice);
+  const first = await store.current(id);
+  await admin.query("insert into pursuit.approvals(pursuit_id,snapshot_id,id,actor,checkpoint) values ($1,$2,$3,$4,2)",
+    [id, first.snapshotId, randomUUID(), alice]);
+  const route = await import("../../app/api/pursuit/[id]/history/route");
+  const read = () => route.GET(new Request("http://localhost/?engine=design"), context(id));
+  const apply = (body: object) => route.POST(request({ engine: "design", ...body }), context(id));
+  acting = reader;
+  assert.equal((await read()).status,404);
+  await store.manage(id, { kind: "reviewer", target: reader });
+  const { history, currentRevision } = await (await read()).json();
+  assert.equal(currentRevision,3);
+  assert.equal(history[0].revision,4);
+  const merge = { action: "merge", sourceRevision: 4, baseRevision: 3, result: { ...design, approach: "A and B" } };
+  assert.equal((await apply(merge)).status,404);
+  acting = alice;
+  assert.equal((await apply(merge)).status,200);
+  assert.equal((await store.history(id,"design"))[0].content.approach,"A and B");
+  assert.ok((await admin.query("select stale_at from pursuit.approvals where pursuit_id=$1", [id])).rows[0].stale_at);
+  const restore = { action: "restore", baseRevision: 5, sourceRevision: 1 };
+  assert.equal((await apply(restore)).status,200);
+  const now = await store.current(id);
+  assert.deepEqual(now.results.design,design);
+  assert.equal(now.revisions.design,6);
+  assert.equal(now.revisions.match,2);
+  assert.equal((await apply(restore)).status,409);
+  assert.equal((await store.current(id)).snapshotId,now.snapshotId);
+  assert.equal((await store.history(id,"design"))[1].source_revision,1);
+  assert.notDeepEqual((await store.snapshot(id,first.snapshotId!)).design,design);
+});
+
+test("late generation and superseded runs cannot replace a human revision or charge usage", async () => {
+  const id = versioned.id, owner = storeFor(pool, alice);
+  const before = await owner.current(id);
+  const late = { ...generated, commandId: randomUUID(), baseRevision: 1 };
+  await assert.rejects(owner.saveStage(id, late), /stale/i);
+  await assert.rejects(owner.saveStage(id, { ...late, baseRevision: 6 }), /stale/i);
+  assert.equal((await owner.current(id)).snapshotId,before.snapshotId);
+  await owner.saveStage(id, generated);
+  const next = await owner.beginRun(id, "reset");
+  await assert.rejects(owner.saveStage(id, { ...late, engine: "create", baseRevision: 0 }), /stale/i);
+  assert.equal((await admin.query("select from pursuit.stage_attempts where command_id=$1",[late.commandId])).rowCount,0);
+  await owner.saveStage(id, { ...generated, ...next, commandId: randomUUID() });
+  assert.equal((await owner.current(id)).revisions.design,8);
+  assert.deepEqual((await owner.snapshot(id,before.snapshotId!)).design,design);
+});
+
+test("selection revisions retain overlapping choices, bind snapshots and recheck source visibility", async () => {
+  const id = versioned.id, owner = storeFor(pool,alice);
+  const claim = randomUUID(), selection = randomUUID();
+  await admin.query("insert into pursuit.requirements values ($1,1,'req','Example')", [id]);
+  await admin.query("insert into pursuit.claims values ($1,$2,1,'req','Example')", [id, claim]);
+  await admin.query("insert into pursuit.sources values ($1,'fixture','v1')", [id]);
+  const choice = { selection, claim, source: "fixture", version: "v1", passage: "p1", baseRevision: 0 };
+  await assert.rejects(owner.selectEvidence(id, choice));
+  await admin.query("insert into pursuit.source_access values ($1,'fixture','v1',$2)", [id,alice]);
+  const initial = await owner.current(id);
+  const a = await owner.selectEvidence(id, choice);
+  assert.equal(a.ok,true);
+  const first = await owner.current(id);
+  assert.notEqual(first.snapshotId,initial.snapshotId);
+  const b = await owner.selectEvidence(id,{ ...choice, passage: "p2" });
+  assert.equal(b.ok,false);
+  assert.equal((await owner.current(id)).snapshotId,first.snapshotId);
+  await owner.selectEvidence(id,{ ...choice, passage: "p3", baseRevision: 1 });
+  const latest = await owner.current(id);
+  assert.deepEqual(latest.revisions,first.revisions);
+  assert.deepEqual((await owner.selectionHistory(id,selection)).map(x => x.passage_key),["p3","p2","p1"]);
+  assert.equal((await admin.query("select revision from pursuit.snapshot_selections where snapshot_id=$1",
+    [first.snapshotId])).rows[0].revision,1);
+  assert.deepEqual(await storeFor(pool,reader).selectionHistory(id,selection),[]);
+  await admin.query("delete from pursuit.source_access where pursuit_id=$1",[id]);
+  assert.deepEqual(await owner.selectionHistory(id,selection),[]);
+});
+
+test("reset invalidates approval immediately and permits explicit recovery before regeneration", async () => {
+  const id = versioned.id, owner = storeFor(pool, alice);
+  const old = await owner.current(id);
+  await admin.query("insert into pursuit.approvals(pursuit_id,snapshot_id,id,actor,checkpoint) values ($1,$2,$3,$4,1)",
+    [id,old.snapshotId,randomUUID(),alice]);
+  const run = await owner.beginRun(id,"reset");
+  assert.ok((await admin.query("select stale_at from pursuit.approvals where snapshot_id=$1",[old.snapshotId])).rows[0].stale_at);
+  assert.equal((await owner.edit(id, { engine:"design", baseRevision:0, action:"restore", sourceRevision:2 })).ok,true);
+  await assert.rejects(owner.saveStage(id,{ ...generated,...run,commandId:randomUUID() }),/stale/i);
+  assert.deepEqual((await owner.current(id)).results.design,{ ...design,approach:"Second" });
+});
+
+test("checkpoint decisions require the live owner, current basis and exact reviewed pair", async () => {
+  const id = randomUUID(), owner = storeFor(pool, alice), runId = randomUUID();
+  await owner.savePursuit({ ...fixture, id });
+  await owner.manage(id, { kind: "reviewer", target: reader });
+  for (const engine of ["understand","strategize","match","design","create"] as const) {
+    await owner.saveStage(id, { ...generated, engine, commandId: randomUUID(), runId,
+      result: { private: "secret proposal wording" } });
+  }
+  const snapshot = (await owner.current(id)).snapshotId!;
+  const first = { checkpoint: 1, snapshot, command: randomUUID() };
+  const pair = { checkpoint: 2, snapshot, command: randomUUID(), word: randomUUID(), deck: randomUUID() };
+  await assert.rejects(storeFor(pool, reader).confirm(id, first));
+  await assert.rejects(storeFor(pool, bob).confirm(id, first));
+  await assert.rejects(owner.confirm(id, { ...first, exception: true }));
+  await assert.rejects(owner.confirm(id, { ...first, actor: reader }));
+  await assert.rejects(owner.confirm(id, { ...first, snapshot: randomUUID() }));
+  await assert.rejects(owner.confirm(id, pair));
+  await Promise.all([owner.confirm(id, first), owner.confirm(id, first)]);
+  await assert.rejects(owner.confirm(id, pair));
+  const artifact = async (key: string, format: string) => admin.query(
+    "insert into pursuit.artifacts(pursuit_id,snapshot_id,id,format,file_version) values ($1,$2,$3,$4,$5)",
+    [id,snapshot,key,format,randomUUID()]);
+  await artifact(pair.word, "docx");
+  await artifact(pair.deck, "pptx");
+  await assert.rejects(owner.confirm(id, { ...pair, word: pair.deck, deck: pair.word }));
+  await assert.rejects(owner.confirm(id, { ...pair, command: first.command }));
+  await admin.query("insert into pursuit.findings values ($1,$2,$3,'open')",[id,snapshot,randomUUID()]);
+  await assert.rejects(owner.confirm(id, pair));
+  await admin.query("update pursuit.findings set status='resolved' where pursuit_id=$1",[id]);
+  await owner.confirm(id, pair);
+  const active = async () => (await admin.query(
+    "select checkpoint from pursuit.approvals where pursuit_id=$1 and stale_at is null order by checkpoint",[id]))
+    .rows.map(r => r.checkpoint);
+  assert.deepEqual(await active(), [1,2]);
+  await assert.rejects(admin.query("update pursuit.artifacts set file_version='replaced' where pursuit_id=$1", [id]));
+  await artifact(randomUUID(),"docx");
+  assert.deepEqual(await active(),[1]);
+  await assert.rejects(owner.confirm(id, pair));
+  await assert.rejects(owner.confirm(id, { ...pair, command: randomUUID() }));
+  await owner.edit(id, { engine: "design", baseRevision: 1, result: design });
+  assert.deepEqual(await active(),[1]);
+  await assert.rejects(owner.confirm(id, first));
+  await owner.edit(id, { engine: "match", baseRevision: 1, result: scenarios[0].results.match });
+  assert.deepEqual(await active(),[]);
+  const events = await owner.audit(id);
+  assert.equal(events.filter(e => e.action === "approval.recorded").length,2);
+  assert.equal(events.filter(e => e.action === "approval.stale").length,2);
+  assert.ok(events.some(e => e.action === "section.edit" && e.revision === 2));
+  assert.doesNotMatch(JSON.stringify(events), /secret proposal wording/);
+  await assert.rejects(storeFor(pool, reader).audit(id));
+  await assert.rejects(storeFor(pool, bob).audit(id));
+  for (const table of ["audit","approvals"]) {
+    for (const op of ["delete from ", "insert into "]) {
+      await assert.rejects(pool.query(op + "pursuit." + table + (op.startsWith("insert") ? " default values" : "")), {code:"42501"});
+    }
+    await assert.rejects(pool.query("update pursuit." + table + " set actor='other'"), {code:"42501"});
+  }
+});
+
+test("audit tracks real exports and conflicts without draft contents", async () => {
+  const owner = storeFor(pool,alice);
+  const events = await owner.audit(shared.id);
+  for (const action of ["export.internal.docx","export.internal.pptx","export.client.docx"]) {
+    assert.equal(events.filter(e => e.action === action && e.snapshot_id).length, 1);
+  }
+  assert.doesNotMatch(JSON.stringify(events), /Please verify|private source/);
+  const revisions = await owner.audit(versioned.id);
+  for (const action of ["section.conflict","section.merge","section.restore","selection.accepted","selection.conflict"])
+    assert.ok(revisions.some(e => e.action === action), action);
+});
+
+test("revoke selected proof, invalidate strategy and refuse downstream reuse", async () => {
+  const id = randomUUID(), owner = storeFor(pool, alice), runId = randomUUID();
+  await owner.savePursuit({ ...fixture, id });
+  const first = { checkpoint: 1, command: randomUUID() };
+  for (const engine of ["understand","strategize","match","design","create"] as const) {
+    await owner.saveStage(id, { ...generated, engine, commandId: randomUUID(), runId });
+    if (engine === "understand") await assert.rejects(owner.confirm(id, {
+      ...first, snapshot: (await owner.current(id)).snapshotId,
+    }));
+  }
+  const claim = randomUUID();
+  await admin.query("insert into pursuit.requirements values ($1,1,'req','Example')", [id]);
+  await admin.query("insert into pursuit.claims values ($1,$2,1,'req','Example')", [id,claim]);
+  await admin.query("insert into pursuit.sources values ($1,'confidential source','v1')", [id]);
+  await admin.query("insert into pursuit.source_access values ($1,'confidential source','v1',$2)", [id,alice]);
+  await owner.selectEvidence(id, { selection: randomUUID(), claim, source:"confidential source",
+    version:"v1", passage:"p1", baseRevision:0 });
+  const current = await owner.current(id);
+  await owner.confirm(id, { ...first, snapshot: current.snapshotId });
+  await owner.draft(id, current.version, "internal");
+  const { download } = await import("../../lib/pursuit/download");
+  await assert.rejects(download(owner, request({ pursuitId: id, version: current.version, mode: "internal" }),
+    "docx", async () => {
+      await admin.query("delete from pursuit.source_access where pursuit_id=$1", [id]);
+      return Buffer.from("discard this output");
+    }));
+  assert.ok(!(await owner.audit(id)).some(e => e.action.startsWith("export.")));
+  await assert.rejects(owner.draft(id, current.version, "internal"));
+  await assert.rejects(owner.confirm(id, { ...first, snapshot: current.snapshotId, command: randomUUID() }));
+  assert.ok((await owner.audit(id)).some(e => e.action === "approval.stale"));
+  assert.doesNotMatch(JSON.stringify(await owner.audit(id)), /confidential source/);
+});
+
+test("recovery retains the human decision and audit trail without restoring later access", async () => {
+  const id = randomUUID(), owner = storeFor(pool,alice), runId = randomUUID();
+  await owner.savePursuit({ ...fixture, id });
+  for (const engine of ["understand","match","strategize"] as const)
+    await owner.saveStage(id, { ...generated, engine, commandId: randomUUID(), runId });
+  const cmd = { command: randomUUID(), checkpoint: 1, snapshot: (await owner.current(id)).snapshotId };
+  await owner.confirm(id, cmd);
+  const backup = join(root, "review-backup");
+  await (await import("../../lib/pursuit/runtime")).closeRepository();
+  await Promise.all([pool.end(),admin.end()]);
+  stop();
+  cpSync(data,backup,{ recursive:true });
+  start();
+  admin = new Pool(config);
+  pool = new Pool(appConfig);
+  await storeFor(pool,alice).manage(id,{kind:"reviewer",target:reader});
+  await storeFor(pool,reader).current(id);
+  await Promise.all([pool.end(),admin.end()]);
+  stop();
+  data = join(root, "review-restored");
+  cpSync(backup,data,{ recursive:true });
+  start();
+  admin = new Pool(config);
+  pool = new Pool(appConfig);
+  const restored = storeFor(pool,alice);
+  await assert.rejects(storeFor(pool,reader).current(id));
+  assert.equal((await restored.current(id)).snapshotId,cmd.snapshot);
+  await restored.confirm(id,cmd);
+  const records = (await restored.audit(id)).filter(e => e.action === "approval.recorded");
+  assert.equal(records.length,1);
+  assert.equal(records[0].object_id,cmd.command);
+  await restored.manage(id,{kind:"reviewer",target:reader});
+  await restored.manage(id,{kind:"transfer",target:reader});
+  await assert.rejects(restored.audit(id));
+  assert.ok((await storeFor(pool,reader).audit(id)).some(e => e.action === "approval.stale"));
+});
+
+test("a queued edit rechecks membership after removal and leaves no revision or success event", async () => {
+  const id = randomUUID(), owner = storeFor(pool,alice), author = storeFor(pool,writer);
+  await owner.savePursuit({ ...fixture,id });
+  await owner.saveStage(id, { ...generated, runId:randomUUID(), commandId:randomUUID() });
+  await owner.manage(id,{kind:"contributor",target:writer});
+  await owner.manage(id,{kind:"assign",target:writer,section:"design",due:"2027-02-01T00:00:00Z"});
+  const before = await author.current(id);
+  const lock = await admin.connect();
+  try {
+    await lock.query("begin");
+    await lock.query("select pg_advisory_xact_lock(hashtextextended($1::uuid::text,0))",[id]);
+    const queued = assert.rejects(author.edit(id,{engine:"design",baseRevision:1,result:design}),/Denied/);
+    let waiting = false;
+    for (let attempt=0; attempt<100 && !waiting; attempt++) {
+      waiting = (await admin.query(
+        "select from pg_locks where locktype='advisory' and not granted")).rowCount! > 0;
+      if (!waiting) await new Promise(resolve => setTimeout(resolve,10));
+    }
+    assert.ok(waiting, "edit did not queue");
+    await lock.query("select set_config('pursuit.subject',$1,true)",[alice]);
+    await lock.query("select pursuit.manage($1,'remove',$2,null,null)",[id,writer]);
+    await lock.query("commit");
+    await queued;
+  } finally {
+    await lock.query("rollback");
+    lock.release();
+  }
+  assert.equal((await owner.current(id)).snapshotId,before.snapshotId);
+  assert.ok(!(await owner.audit(id)).some(e => e.action === "section.edit"));
+});
+
+test("saved PostgreSQL stages replay costs and export named or masked without browser-supplied results", async () => {
+  const id = randomUUID(), runId = randomUUID(), owner = storeFor(pool, alice);
+  await owner.savePursuit({ ...fixture, id, clientName: "Cascadia Outdoor Brands",
+    opportunityName: "Cascadia ERP — QA" });
+  const stats = { model: "fake", method: "test", started: 1, elapsedMs: 10, retries: 0,
+    input: 1, output: 2, read: 0, written: 0, missing: false, cost: 0.15 };
+  const data = scenarios[0].results;
+  for (const engine of ["understand","match","strategize","design","create"] as const) {
+    const result = engine === "understand" ? { ...data.understand, clientDescriptor: "Cascadia and Driftline" }
+      : engine === "strategize" || engine === "create" ? {} : data[engine];
+    await owner.saveStage(id, { ...generated, runId, engine, result, commandId: randomUUID(),
+      sources: [{ docName: "hidden provenance" }], stats });
+  }
+  acting = alice;
+  const { replay } = await import("../../lib/pursuit/runtime");
+  const stream = await (await replay(owner,id)).text();
+  assert.equal(stream.match(/"cost":0.15/g)?.length,5);
+  assert.doesNotMatch(stream,/hidden provenance/);
+  const state = await owner.current(id);
+  const args = { pursuitId:id, version:state.version, mode:"internal" };
+  const { extractTextFromBuffer } = await import("../../lib/armory/extract");
+  for (const [ext, route] of [["docx", await import("../../app/api/export/docx/route")],
+    ["pptx", await import("../../app/api/export/pptx/route")]] as const) {
+    for (const invalid of [{ maskBuyer:"true" }, {aliases:"x".repeat(1001)}, {results:{}}, {clientName:"other"}])
+      assert.equal((await route.POST(request({ ...args,...invalid }))).status,404);
+    for (const maskBuyer of [false,true]) {
+      const response = await route.POST(request(maskBuyer ? { ...args,maskBuyer,aliases:"Cascadia, Driftline" } : args));
+      assert.equal(response.status,200);
+      const filename = response.headers.get("content-disposition")!;
+      const text = await extractTextFromBuffer(Buffer.from(await response.arrayBuffer()), "draft." + ext);
+      if (maskBuyer) {
+        assert.doesNotMatch(filename + text, /cascadia|driftline/i);
+        assert.match(filename, /Confidential/);
+      } else {
+        assert.match(filename, /Cascadia-ERP-%E2%80%94-QA/);
+        assert.match(text,/Cascadia/);
+      }
+    }
+  }
+  assert.deepEqual(await owner.current(id),state);
+  assert.equal((await owner.audit(id)).filter(e => e.action.startsWith("export.")).length,4);
+});

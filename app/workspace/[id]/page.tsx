@@ -1,3 +1,5 @@
+import { relational, repository } from "@/lib/pursuit/runtime";
+import { Team } from "@/components/team";
 import { requirePilot } from "@/lib/auth/server";
 import { SiteHeader } from "@/components/site-header";
 import { Workspace } from "@/components/workspace";
@@ -13,14 +15,17 @@ export default async function WorkspacePage({
 }) {
   const pilot = await requirePilot();
   const { id } = await params;
-  const pursuit = await loadPursuit(id, pilot.owner);
+  const shared = relational();
+  const workspace = shared ? await Promise.resolve().then(() => repository(pilot).workspace(id)).catch(() => null) : null;
+  const pursuit = shared ? workspace?.pursuit : await loadPursuit(id, pilot.owner);
   if (!pursuit) notFound();
 
   return (
     <div className="flex min-h-screen flex-col">
       <SiteHeader name={pilot.displayName} />
       <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-6 px-6 py-8">
-        <Workspace pursuit={pursuit} />
+        {workspace && <Team id={id} role={workspace.access.role} />}
+        <Workspace pursuit={pursuit} access={workspace?.access} />
       </main>
     </div>
   );

@@ -1,3 +1,4 @@
+import { guarded, relational } from "@/lib/pursuit/runtime";
 import { currentPilot } from "@/lib/auth/server";
 import { NextResponse } from "next/server";
 import {
@@ -22,6 +23,10 @@ export async function PATCH(
   const pilot = await currentPilot();
   if (!pilot) return Response.json({ error: "Sign in required" }, { status: 401 });
   const { id } = await params;
+  if (relational()) return guarded(pilot, async store => {
+    const saved = await store.edit(id, await req.json());
+    return Response.json(saved, { status: saved.ok ? 200 : 409 });
+  });
 
   const pursuit = await loadPursuit(id, pilot.owner);
   if (!pursuit) {
@@ -77,6 +82,8 @@ export async function GET(
   const pilot = await currentPilot();
   if (!pilot) return Response.json({ error: "Sign in required" }, { status: 401 });
   const { id } = await params;
+  if (relational()) return guarded(pilot, async store =>
+    Response.json({ ok: true, id, ...await store.current(id) }));
   const pursuit = await loadPursuit(id, pilot.owner);
   if (!pursuit) {
     return NextResponse.json({ error: "pursuit not found" }, { status: 404 });

@@ -1,4 +1,5 @@
 import { OversizedPursuit } from "@/lib/pursuit/record";
+import { denied, relational, repository } from "@/lib/pursuit/runtime";
 import { currentPilot } from "@/lib/auth/server";
 import { NextResponse } from "next/server";
 import { parseRfp } from "@/lib/rfp/parse";
@@ -43,7 +44,12 @@ export async function POST(req: Request) {
       clientName,
       rfp,
     };
-    await savePursuit(record, pilot.owner);
+    if (relational()) {
+      try { await repository(pilot).savePursuit(record); }
+      catch { return denied(); }
+    } else {
+      await savePursuit(record, pilot.owner);
+    }
 
     return NextResponse.json({
       pursuitId: record.id,

@@ -1,3 +1,4 @@
+import { guarded, relational } from "@/lib/pursuit/runtime";
 import { currentPilot } from "@/lib/auth/server";
 import { NextResponse } from "next/server";
 import { Index } from "@upstash/vector";
@@ -24,6 +25,12 @@ export async function POST(
   const pilot = await currentPilot();
   if (!pilot) return Response.json({ error: "Sign in required" }, { status: 401 });
   const { id } = await params;
+  if (relational()) return guarded(pilot, async store => {
+    const body = await req.text();
+    if (body && JSON.stringify(JSON.parse(body)) !== "{}") throw Error("Full reset only");
+    await store.beginRun(id, "reset");
+    return Response.json({ ok: true });
+  });
 
   const pursuit = await loadPursuit(id, pilot.owner);
   if (!pursuit) {

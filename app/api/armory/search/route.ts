@@ -1,3 +1,4 @@
+import { guarded, relational } from "@/lib/pursuit/runtime";
 import { currentPilot } from "@/lib/auth/server";
 import { NextResponse } from "next/server";
 import { retrieve } from "@/lib/armory/retrieve";
@@ -10,6 +11,11 @@ export const dynamic = "force-dynamic";
 export async function GET(req: Request) {
   const pilot = await currentPilot();
   if (!pilot) return Response.json({ error: "Sign in required" }, { status: 401 });
+  if (relational()) return guarded(pilot, async store => {
+    const params = new URL(req.url).searchParams;
+    const hits = await store.evidence(params.get("pursuitId") ?? "", params.get("q") ?? "");
+    return Response.json({ ok: true, hits });
+  });
   if (!pilot.admin) return Response.json({ error: "Admin required" }, { status: 403 });
   const { searchParams } = new URL(req.url);
   const q = searchParams.get("q");

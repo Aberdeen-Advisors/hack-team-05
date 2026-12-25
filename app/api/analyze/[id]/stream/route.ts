@@ -1,3 +1,5 @@
+import { guarded, relational, replay } from "@/lib/pursuit/runtime";
+import { execute } from "@/lib/pursuit/execute";
 import { currentPilot } from "@/lib/auth/server";
 import { NextResponse } from "next/server";
 import {
@@ -65,6 +67,7 @@ export async function GET(
   const pilot = await currentPilot();
   if (!pilot) return Response.json({ error: "Sign in required" }, { status: 401 });
   const { id } = await params;
+  if (relational()) return guarded(pilot, store => replay(store, id));
   const pursuit = await loadPursuit(id, pilot.owner);
   if (!pursuit) {
     return NextResponse.json({ error: "not found" }, { status: 404 });
@@ -275,4 +278,15 @@ async function runWithLease(
     await withTimeout(saveLease(id, 0), CACHE_WRITE_TIMEOUT_MS, "clearLease")
       .catch(() => console.warn("[stream] lease release timed out"));
   }
+}
+
+export async function POST(req: Request, { params }: { params: Promise<{ id: string }> }) {
+  const pilot = await currentPilot();
+  if (!pilot) return Response.json({ error: "Sign in required" }, { status: 401 });
+  const { id } = await params;
+  return guarded(pilot, async store => {
+    if (req.headers.get("content-type") !== "application/json") throw Error("Denied");
+    await execute(store, id);
+    return Response.json({ ok: true });
+  });
 }

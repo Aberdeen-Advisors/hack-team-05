@@ -1,0 +1,143 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import { build } from "esbuild";
+
+const { chromium } = createRequire(import.meta.url)("playwright");
+
+test("editor sends displayed revisions, advances after save and retains a conflicting draft", async t => {
+  const bundle = await build({
+    stdin: { loader: "tsx", resolveDir: process.cwd(), contents: `
+      import { createRoot } from "react-dom/client";
+      import { EditingProvider, useEditing } from "./lib/editing/context";
+      function Form() {
+        const { updateEngine, edits, saveState } = useEditing();
+        return <>
+          <button onClick={() => updateEngine("design", { approach: "Draft" })}>Save</button>
+          <output>{saveState} {edits.design?.approach}</output>
+        </>;
+      }
+      createRoot(document.querySelector("main")).render(
+        <EditingProvider pursuitId="fixture" revisions={{design: 8}} streamedResults={{design:{approach:"Old"}}}>
+          <Form/>
+        </EditingProvider>);
+    ` }, bundle: true, write: false, jsx: "automatic", platform: "browser",
+  });
+  const browser = await chromium.launch({ channel: "msedge", headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ offline: true });
+  page.setDefaultTimeout(4000);
+  await page.setContent("<main></main>");
+  await page.evaluate(() => {
+    window.calls = [];
+    window.fetch = async (_, options) => {
+      window.calls.push(JSON.parse(options.body));
+      return window.calls.length === 1 ? Response.json({ ok: true, revision: 9 })
+        : Response.json({ ok: false, currentRevision: 10, revision: 11 }, { status: 409 });
+    };
+  });
+  await page.addScriptTag({ content: bundle.outputFiles[0].text });
+  await page.locator("button").click();
+  await page.getByText("saving Draft").waitFor({timeout: 500});
+  await page.getByText("saved Draft").waitFor();
+  assert.equal(await page.evaluate(() => window.calls[0].baseRevision), 8);
+  await page.locator("button").click();
+  await page.getByText("error Draft").waitFor();
+  assert.equal(await page.evaluate(() => window.calls[1].baseRevision), 9);
+});
+
+test("history shows changed fields and explicitly merges a retained proposal against the displayed head", async t => {
+  const bundle = await build({
+    stdin: { loader: "tsx", resolveDir: process.cwd(), contents: `
+      import { createRoot } from "react-dom/client";
+      import { RevisionHistory } from "./components/revision-history";
+      createRoot(document.querySelector("main")).render(
+        <RevisionHistory id="fixture" engine="design" canEdit={true}
+          onApply={(revision, content) => window.applied = {revision, content}}/>);
+    ` }, bundle: true, write: false, jsx: "automatic", platform: "browser",
+  });
+  const browser = await chromium.launch({ channel: "msedge", headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ offline: true });
+  page.setDefaultTimeout(4000);
+  await page.setContent("<main></main>");
+  await page.evaluate(() => {
+    window.fetch = async (_, options) => {
+      if (options?.body) {
+        window.command = JSON.parse(options.body);
+        return Response.json({ ok: true, revision: 5 });
+      }
+      return Response.json({ currentRevision: 3, history: [
+        { revision: 4, accepted: false, content: { approach: "Proposal", staffing: "Same" } },
+        { revision: 3, accepted: true, content: { approach: "Current", staffing: "Same" } },
+      ] });
+    };
+  });
+  await page.addScriptTag({ content: bundle.outputFiles[0].text });
+  await page.getByText("Revision history").click();
+  await page.getByText("Proposal", { exact: true }).waitFor();
+  await page.getByText("Current", { exact: true }).waitFor();
+  assert.equal(await page.getByText("Same", { exact: true }).count(),0);
+  await page.getByLabel("Use selected approach").check();
+  await page.getByText("Save merge").click();
+  await page.waitForFunction(() => !!window.applied);
+  assert.deepEqual(await page.evaluate(() => window.command), { action:"merge", engine:"design",
+    sourceRevision:4, baseRevision:3, result:{ approach:"Proposal", staffing:"Same" } });
+  assert.equal(await page.evaluate(() => window.applied.revision),5);
+});
+
+test("workspace keeps masking independent of PostgreSQL draft permissions", async t => {
+  const bundle = await build({
+    stdin: { loader:"tsx", resolveDir:process.cwd(), contents: `
+      import { createRoot } from "react-dom/client";
+      import { Workspace } from "./components/workspace";
+      const root = createRoot(document.querySelector("main"));
+      window.display = role => root.render(<Workspace
+        pursuit={{ id:"fixture", opportunityName:"Cascadia ERP", clientName:"Cascadia",
+          rfp:{ fileName:"fixture.txt", fullText:"sample", charCount:6, jurisdiction:"private" } }}
+        access={role ? {role, sections:[]} : undefined} />);
+      window.display("reviewer");
+    ` }, bundle:true, write:false, jsx:"automatic", platform:"browser",
+    define: { "process.env.NEXT_PUBLIC_SOURCE_NAMES": "undefined" },
+  });
+  const browser = await chromium.launch({ channel:"msedge", headless:true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ offline:true });
+  page.setDefaultTimeout(5000);
+  await page.setContent("<main></main>");
+  await page.evaluate(() => {
+    const results = { understand:{clientDescriptor:"Cascadia"}, strategize:{}, match:{}, design:{}, create:{} };
+    window.EventSource = class {
+      constructor() {
+        queueMicrotask(() => {
+          const send = event => this.onmessage({data:JSON.stringify(event)});
+          for (const [engine,result] of Object.entries(results))
+            send({type:"engine.done",engine,result,revision:1,stats:{cost:0.1,model:"fixture",started:1,elapsedMs:1,missing:true}});
+          send({type:"run.done"});
+        });
+      }
+      close() {}
+    };
+    window.calls = [];
+    window.fetch = async (url,options) => {
+      if (url.endsWith("/results")) return Response.json({version:"saved",results});
+      window.calls.push(JSON.parse(options.body));
+      return new Response("file");
+    };
+    HTMLAnchorElement.prototype.click = () => {};
+  });
+  await page.addScriptTag({content:bundle.outputFiles[0].text});
+  const word = page.getByRole("button",{name:"Export Word"});
+  await page.getByText(/0.500 estimated for saved stages/).waitFor();
+  assert.ok(await word.isDisabled());
+  await page.evaluate(() => window.display("contributor"));
+  await word.click();
+  await page.getByLabel(/Mask the current buyer/).check();
+  await page.getByLabel(/Also mask short names/).fill("Driftline");
+  await page.getByRole("button",{name:"Export Deck"}).click();
+  await page.waitForFunction(() => window.calls.length === 2);
+  assert.deepEqual(await page.evaluate(() => window.calls), [
+    {pursuitId:"fixture",version:"saved",mode:"internal",maskBuyer:false,aliases:""},
+    {pursuitId:"fixture",version:"saved",mode:"internal",maskBuyer:true,aliases:"Driftline"},
+  ]);
+});

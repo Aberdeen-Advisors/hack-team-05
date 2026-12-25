@@ -1,5 +1,6 @@
 "use client";
 
+import { RevisionHistory } from "./revision-history";
 import { RunDetails } from "./run-details";
 import type { StageStats } from "@/lib/engines/metrics";
 import { useEffect, useMemo, useState } from "react";
@@ -76,15 +77,18 @@ const VALID_TABS: EngineName[] = [
   "create",
 ];
 
-export function Workspace({ pursuit }: { pursuit: PursuitRecord }) {
+type Access = { role: string; sections: string[] };
+
+export function Workspace({ pursuit, access }: { pursuit: PursuitRecord; access?: Access }) {
   return (
-    <WorkspaceInner pursuit={pursuit} />
+    <WorkspaceInner pursuit={pursuit} access={access} />
   );
 }
 
-function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
+function WorkspaceInner({ pursuit, access }: { pursuit: PursuitRecord; access?: Access }) {
   const [state, setState] = useState<RunState>(INITIAL);
   const [activeTab, setActiveTab] = useState<EngineName>("understand");
+  const [revisions, setRevisions] = useState<Partial<Record<EngineName, number>>>({});
   const [runDone, setRunDone] = useState(false);
 
   // Pick up initial tab from URL hash (e.g., /workspace/xyz#strategize).
@@ -114,6 +118,8 @@ function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
             }
           | {
               type: "engine.done";
+              revision?: number;
+              stats?: StageStats;
               engine: EngineName;
               result: unknown;
             }
@@ -142,6 +148,7 @@ function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
             },
           }));
         } else if (data.type === "engine.done") {
+          if (data.revision) setRevisions(prev => ({ ...prev, [data.engine]: data.revision }));
           setState((s) => ({
             ...s,
             [data.engine]: {
@@ -149,6 +156,7 @@ function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
               status: "done",
               partial: undefined,
               result: data.result as never,
+              stats: data.stats,
             },
           }));
         } else if (data.type === "engine.sources") {
@@ -200,9 +208,10 @@ function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
   );
 
   return (
-    <EditingProvider pursuitId={pursuit.id} streamedResults={streamedResults}>
+    <EditingProvider revisions={access ? revisions : undefined} pursuitId={pursuit.id} streamedResults={streamedResults}>
       <WorkspaceBody
         pursuit={pursuit}
+        access={access}
         state={state}
         streamedResults={streamedResults}
         activeTab={activeTab}
@@ -217,6 +226,7 @@ function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
 }
 
 function WorkspaceBody({
+  access,
   pursuit,
   state,
   streamedResults,
@@ -227,6 +237,7 @@ function WorkspaceBody({
   exporting,
   setExporting,
 }: {
+  access?: Access;
   pursuit: PursuitRecord;
   state: RunState;
   streamedResults: Record<EngineName, Record<string, unknown> | undefined>;
@@ -237,7 +248,7 @@ function WorkspaceBody({
   exporting: null | "pptx" | "docx";
   setExporting: (v: null | "pptx" | "docx") => void;
 }) {
-  const { editMode, setEditMode, saveState, edits } = useEditing();
+  const { editMode, setEditMode, saveState, edits, applyRevision } = useEditing();
 
   // Merge streamed engine state with any user edits — edits win for engines
   // the user has touched; unedited engines pass through streamed data.
@@ -263,22 +274,31 @@ function WorkspaceBody({
   const [maskBuyer, setMaskBuyer] = useState(false);
   const [aliases, setAliases] = useState("");
   const canMask = pursuit.clientName?.trim() || aliases.split(",").some(s => s.trim());
+  const canEdit = !access || access.role === "owner" ||
+    (access.role === "contributor" && access.sections.includes(activeTab));
   const canExport = (!maskBuyer || canMask) &&
-    runDone && effectiveResults.understand && effectiveResults.create;
+    (!access || (saveState !== "error" && saveState !== "saving")) &&
+    access?.role !== "reviewer" && runDone && effectiveResults.understand && effectiveResults.create;
 
   async function exportFile(kind: "pptx" | "docx") {
     if (!canExport) return;
     setExporting(kind);
     try {
+      const options = { pursuitId: pursuit.id, maskBuyer, aliases: maskBuyer ? aliases : "" };
+      let selection;
+      if (access) {
+        const check = await fetch(`/api/pursuit/${pursuit.id}/results`, { cache: "no-store" });
+        if (!check.ok) throw Error("Draft unavailable.");
+        const { version, results } = await check.json();
+        if (VALID_TABS.some(key => JSON.stringify(results[key]) !== JSON.stringify(effectiveResults[key]))) {
+          throw Error("The saved draft differs from this view. Wait for saves or refresh before exporting.");
+        }
+        selection = { ...options, version, mode: "internal" };
+      }
       const res = await fetch(`/api/export/${kind}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          pursuitId: pursuit.id,
-          maskBuyer,
-          aliases: maskBuyer ? aliases : "",
-          results: effectiveResults,
-        }),
+        body: JSON.stringify(selection ?? { ...options, results: effectiveResults }),
       });
       if (!res.ok) {
         const message = await res.json().catch(() => null);
@@ -339,6 +359,7 @@ function WorkspaceBody({
             {/* Edit / read toggle */}
             <button
               type="button"
+              disabled={!canEdit}
               onClick={() => setEditMode(!editMode)}
               className={cn(
                 "inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors",
@@ -432,9 +453,15 @@ function WorkspaceBody({
 
       <Separator className="bg-border/60" />
 
+      {access && saveState === "error" && <p role="alert">
+        Save incomplete. Your local draft is still here. Finish editing and refresh revision history to check for conflicts.
+      </p>}
+      {access && <RevisionHistory key={activeTab} id={pursuit.id} engine={activeTab}
+        canEdit={canEdit && !editMode && saveState !== "saving"}
+        onApply={(revision, content) => applyRevision(activeTab, revision, content)} />}
       <Tabs
         value={activeTab}
-        onValueChange={(v) => setActiveTab(v as EngineName)}
+        onValueChange={(v) => { if (access) setEditMode(false); setActiveTab(v as EngineName); }}
       >
         <TabsList className="flex h-auto w-full items-stretch justify-start gap-0 rounded-none border-b border-border/60 bg-transparent p-0">
           {(

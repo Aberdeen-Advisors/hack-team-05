@@ -1,4 +1,6 @@
+import { guarded, relational } from "@/lib/pursuit/runtime";
 import { currentPilot } from "@/lib/auth/server";
+import { download } from "@/lib/pursuit/download";
 import { NextResponse } from "next/server";
 import { buildDeck } from "@/lib/export/pptx";
 import { readExport } from "@/lib/export/request";
@@ -11,6 +13,7 @@ export const dynamic = "force-dynamic";
 export async function POST(req: Request) {
   const pilot = await currentPilot();
   if (!pilot) return Response.json({ error: "Sign in required" }, { status: 401 });
+  if (relational()) return guarded(pilot, store => download(store, req, "pptx", buildDeck));
   try {
     const draft = await readExport(req, pilot.owner);
     if (draft instanceof Response) return draft;

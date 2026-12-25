@@ -1,3 +1,6 @@
+// Explicit server-side adapter. Existing prototype callers retain their storage path.
+export { postgresForPilot, type StageCommit } from "./postgres";
+
 import type { StageStats } from "@/lib/engines/metrics";
 import { encodePursuit, decodePursuit } from "./record";
 import { owns } from "@/lib/auth/policy";
