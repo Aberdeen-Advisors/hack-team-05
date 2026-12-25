@@ -410,7 +410,7 @@ function understandingSlide(pptx: PptxGenJS, u: OpportunityBrief) {
     "Understand",
     "What this program actually needs",
     u.clientDescriptor
-      ? `For ${u.clientDescriptor.toLowerCase().replace(/\.$/, "")}.`
+      ? `For ${u.clientDescriptor.replace(/\.$/, "")}.`
       : undefined,
   );
 
@@ -442,11 +442,12 @@ function understandingSlide(pptx: PptxGenJS, u: OpportunityBrief) {
       x,
       y: y0 + 0.6,
       w: colW,
-      h: 3.5,
+      h: 3.42,
       fontFace: FONT,
-      fontSize: 13,
+      fontSize: 12,
+      fit: "shrink",
       color: ONYX,
-      paraSpaceAfter: 8,
+      paraSpaceAfter: 5,
       valign: "top",
     });
   });
@@ -657,61 +658,37 @@ function matchSlide(
 }
 
 function approachSlide(pptx: PptxGenJS, d: SolutionBlueprint) {
-  const s = pptx.addSlide({ masterName: "ABERDEEN" });
-  contentTitle(
-    s,
-    "Design",
-    "How we deliver",
-    "Aberdeen structures delivery through parallel workstreams — each with clear ownership.",
-  );
-
-  const workstreams = (d.workstreams ?? []).slice(0, 3);
-  const colW = 4.05;
-  const gap = 0.2;
-  const startX = 0.6;
-  const y0 = 2.6;
-  const headerColors = [BLUE, TEAL, JADE];
-
-  workstreams.forEach((w, i) => {
-    const x = startX + i * (colW + gap);
-    columnHeader(s, x, y0, colW, w.name ?? `Workstream ${i + 1}`, headerColors[i] ?? BLUE);
-    // Objective
-    s.addText(w.objective ?? "", {
-      x,
-      y: y0 + 0.55,
-      w: colW,
-      h: 1.0,
-      fontFace: FONT,
-      fontSize: 12,
-      color: BLUE,
-      bold: true,
-      valign: "top",
-    });
-    // Activities as square bullets
-    const acts = (w.keyActivities ?? []).slice(0, 5);
-    s.addText(
-      acts.map((a) => ({
-        text: a,
-        options: { bullet: { code: "25A0" }, color: ONYX },
-      })),
-      {
-        x,
-        y: y0 + 1.6,
-        w: colW,
-        h: 2.5,
-        fontFace: FONT,
-        fontSize: 11,
-        color: ONYX,
-        paraSpaceAfter: 4,
-        valign: "top",
-      },
-    );
+  const streams = d.workstreams ?? [];
+  streams.forEach((stream, index) => {
+    // Keep the objective with its activities on every continuation slide.
+    const activities = stream.keyActivities ?? [];
+    const pages = Math.max(1, Math.ceil(activities.length / 4));
+    for (let page = 0; page < pages; page++) {
+      const slide = pptx.addSlide({ masterName: "ABERDEEN" });
+      const label = `WORKSTREAM ${index + 1} OF ${streams.length}`;
+      const common = { fontFace: FONT, margin: 0, fit: "shrink" as const, valign: "middle" as const };
+      slide.addText(pages === 1 ? label : label + `    /    PART ${page + 1} OF ${pages}`, {
+        ...common, x: 0.65, y: 0.35, w: 12, h: 0.28, charSpacing: 3, fontSize: 11, bold: true, color: TEAL,
+      });
+      slide.addText(stream.name || "How we deliver", {
+        ...common, x: 0.65, y: 0.7, w: 12, h: 0.88, fontSize: 24, bold: true, color: BLUE,
+      });
+      slide.addText(stream.objective ?? "", {
+        ...common, x: 0.65, y: 1.72, w: 12, h: 1.12, margin: 9,
+        fill: { color: BLUE }, fontSize: 15, color: WHITE,
+      });
+      const offset = page * 4;
+      activities.slice(offset, offset + 4).forEach((activity, i) => {
+        const y = 3 + i;
+        slide.addText(String(offset + i + 1).padStart(2, "0"), {
+          ...common, x: 0.65, y, w: 0.62, h: 0.93, fontSize: 17, color: TEAL, bold: true,
+        });
+        slide.addText(activity, {
+          ...common, x: 1.38, y, w: 11.27, h: 0.93, fontSize: 13, color: ONYX,
+        });
+      });
+    }
   });
-
-  bottomBanner(
-    s,
-    "Multidisciplinary pods · Referral-based workforce · Delivery, not just direction.",
-  );
 }
 
 /**

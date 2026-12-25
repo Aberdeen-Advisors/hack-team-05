@@ -66,7 +66,7 @@ Exports: `lib/export/docx.ts` / `pptx.ts` — deterministic templates, no model.
 - **Next.js 16.3** — repo AGENTS.md warns APIs may differ from training data; check `node_modules/next/dist/docs/` before nontrivial framework work. `next dev` re-adds the AGENTS.md block; commit it.
 - **Typecheck before commit:** `npm run typecheck` (tsc --noEmit). Build: `npm run build`.
 - **AI Gateway billing:** requires positive credit balance even with BYOK; runs error with a top-up message when empty. A full run cost ~$2 pre-caching/pre-upgrade; expect ~$0.50–0.90 after (verify).
-- **Anonymization contract:** Team 5's guarantee — no real client names in any displayed/exported output. The Armory INDEX may hold real names; UI must not show them publicly (see SourcesStrip env flag). Prior proposals ARE legitimate corpus content.
+- **Buyer and prior clients** Name the current buyer by default. Mask the buyer on request in both exports. Keep prior-client identities out of generated prose and public source labels. Prior proposals ARE legitimate corpus content.
 - **Do not benchmark against the Hanger RFP** — the Armory contains Aberdeen's actual submitted Hanger response; results are contaminated. Use `reference/mock-rfps/` (Cascadia, Sonora, Wayfarer) for testing.
 - Git identity in this repo is set to the user's GitHub noreply (`301334901+harminderb20@users.noreply.github.com`) — Vercel blocks deployments whose commit author email isn't on a GitHub account. The user's work email is now also verified on GitHub.
 - Commit messages end with: `Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>`.

@@ -52,6 +52,11 @@ export function prepareExport(input: Results): Results {
           ? "[NEEDS INPUT] Verify savings with the engagement lead."
           : "[NEEDS INPUT] Verify the measured result with the engagement lead.";
       }
+      // Sprint 0 has no approved-reference registry. Even a nonempty match
+      // list cannot authorize a past-performance assertion in generated prose.
+      if (/\b(?:prior (?:work|engagements?|projects?|results?|exercise|experience|[^\n.!?]{1,45} work)|(?:used|applied) previously|(?:synthetic|target-only) (?:case|exercise|placeholder)|(?:we|Aberdeen|our team) (?:have |has )?(?:mapped|delivered|implemented|deployed|completed|led|performed|executed|worked with))\b/i.test(sentence)) {
+        return "[NEEDS INPUT] Confirm a relevant reference with the practice lead.";
+      }
       return sentence;
     }).join("");
   }
@@ -65,6 +70,15 @@ export function prepareExport(input: Results): Results {
       sections.proposedApproach = review(sections.proposedApproach);
     }
   }
+  if (strategize) {
+    strategize.pointOfView = review(strategize.pointOfView);
+    strategize.competitivePositioning = review(strategize.competitivePositioning);
+    for (const item of strategize.differentiators ?? []) {
+      item.claim = review(item.claim);
+      item.why = review(item.why);
+    }
+  }
+  if (design) design.approach = review(design.approach);
   for (const stream of design?.workstreams ?? []) {
     stream.objective = review(stream.objective);
     stream.keyActivities = stream.keyActivities?.map(review);

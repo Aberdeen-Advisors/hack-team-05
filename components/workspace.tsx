@@ -260,7 +260,10 @@ function WorkspaceBody({
     [edits, streamedResults],
   );
 
-  const canExport =
+  const [maskBuyer, setMaskBuyer] = useState(false);
+  const [aliases, setAliases] = useState("");
+  const canMask = pursuit.clientName?.trim() || aliases.split(",").some(s => s.trim());
+  const canExport = (!maskBuyer || canMask) &&
     runDone && effectiveResults.understand && effectiveResults.create;
 
   async function exportFile(kind: "pptx" | "docx") {
@@ -272,19 +275,21 @@ function WorkspaceBody({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           pursuitId: pursuit.id,
-          opportunityName: pursuit.opportunityName,
+          maskBuyer,
+          aliases: maskBuyer ? aliases : "",
           results: effectiveResults,
         }),
       });
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) {
+        const message = await res.json().catch(() => null);
+        throw new Error(message?.error ?? "Export failed");
+      }
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download =
-        kind === "pptx"
-          ? `${(pursuit.opportunityName ?? "pursuit").replace(/\s+/g, "-")}-deck.pptx`
-          : `${(pursuit.opportunityName ?? "pursuit").replace(/\s+/g, "-")}-proposal.docx`;
+      const encoded = res.headers.get("Content-Disposition")?.match(/filename\*=UTF-8''([^;]+)/i);
+      a.download = encoded ? decodeURIComponent(encoded[1]) : "Proposal." + kind;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -388,6 +393,21 @@ function WorkspaceBody({
               Export Deck
             </button>
           </div>
+        </div>
+        <div className="space-y-2 text-sm text-aberdeen-blue">
+          <label className="flex items-center gap-2">
+            <input type="checkbox" checked={maskBuyer} disabled={!!exporting}
+              onChange={e => setMaskBuyer(e.target.checked)} />
+            Mask the current buyer in Word and PowerPoint
+          </label>
+          {maskBuyer && (
+            <label className="block text-xs">
+              {pursuit.clientName?.trim() ? "Also mask short names and brands" : "Enter the buyer name, short names and brands"} (comma-separated)
+              <input className="mt-1 block w-full rounded border p-2" value={aliases} maxLength={1000}
+                disabled={!!exporting} onChange={e => setAliases(e.target.value)} />
+              The title and filename become generic. Review both files for unlisted names and identifying details.
+            </label>
+          )}
         </div>
         <RunDetails
           stages={state}

@@ -223,6 +223,9 @@ async function runWithLease(
    */
   const CACHE_WRITE_TIMEOUT_MS = 6_000;
 
+  // A prior lease (even one released after a failure) means other calls
+  // may have been billed. Persist this warning alongside the resumed stats.
+  const resumed = cached.leaseUntil != null || !!cached.stats || !!cached.understand;
   const persistingSend = async (
     event: EngineEvent | { type: "run.error"; error: string },
   ) => {
@@ -234,6 +237,7 @@ async function runWithLease(
       ).catch((err) => console.error("[stream] cache write failed", err));
     }
     if (event.type === "engine.sources" || event.type === "engine.error") {
+      if (resumed && event.stats) event = { ...event, stats: { ...event.stats, resumed: true } };
       withTimeout(
         saveEngineSources(id, event.engine, event.type === "engine.sources" ? event.sources : [], event.stats),
         CACHE_WRITE_TIMEOUT_MS,

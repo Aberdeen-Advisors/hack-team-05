@@ -9,6 +9,7 @@ export type StageStats = {
   started: number;
   elapsedMs: number;
   retries: number;
+  resumed?: boolean;
   input: number;
   output: number;
   read: number;
@@ -38,4 +39,13 @@ export function stageStats(model: string, started: number, attempts: (LanguageMo
     ((input - read - written) * 2 + read * rate + written * 2.5 + output * 10) / 1e6;
   return { model, method: METHOD_VERSION, started, elapsedMs: Date.now() - started,
     retries: Math.max(0, attempts.length - 1), input, output, read, written, missing, cost };
+}
+
+// A manual reconciliation is valid only for the same Gateway session.
+// The ledger total already includes billed cancellations. Never add them twice.
+export function reconcileCost(estimate: number | null, receipt: string) {
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(receipt.trim())) return null;
+  const billed = Number(receipt);
+  if (!Number.isFinite(billed)) return null;
+  return { billed, difference: estimate === null ? null : billed - estimate };
 }

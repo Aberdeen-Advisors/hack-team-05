@@ -14,37 +14,24 @@ type Results = {
   create?: ProposalDraft;
 };
 
-/**
- * Defensive scrub of real client names before exports.
- * The system prompt already tells the model to anonymize, but we belt-and-suspender
- * it here so a demo never surfaces a real name from the RFP.
- */
+// Always strip citations. Buyer masking is opt-in and independent of prior-client policy.
 export function anonymizeResults(
   results: Results,
-  opts: { clientName?: string; replacement?: string } = {},
+  opts: { clientName?: string; aliases?: string[]; replacement?: string } = {},
 ): Results {
   const raw = opts.clientName?.trim();
   const replacement = opts.replacement ?? "the client";
 
-  const patterns: RegExp[] = [];
+  const variants = new Set([raw, ...(opts.aliases ?? [])]);
   if (raw) {
-    // Include the raw name plus a bare-form (strip common suffixes like Inc, LLC).
-    const variants = new Set<string>([raw]);
-    variants.add(
-      raw
-        .replace(
-          /\b(inc\.?|llc|ltd\.?|corp\.?|corporation|company|co\.?|plc|gmbh|s\.a\.?|sa|nv)\b/gi,
-          "",
-        )
-        .replace(/\s+/g, " ")
-        .trim(),
-    );
-    patterns.push(
-      ...Array.from(variants)
-        .filter((v) => v.length >= 3)
-        .map((v) => new RegExp(escapeRegex(v), "gi")),
-    );
+    variants.add(raw.replace(/\s+(?:inc|llc|ltd|corp|corporation|company|co|plc|gmbh|s\.a|sa|nv)\.?$/i, ""));
   }
+  const names = Array.from(variants).map(v => v?.trim() ?? "").filter(Boolean)
+    .sort((a, b) => b.length - a.length)
+    .map(v => escapeRegex(v).replace(/\s+/g, "\\s+"));
+  const pattern = names.length
+    ? new RegExp("(?<![\\p{L}\\p{N}])(?:" + names.join("|") + ")(?![\\p{L}\\p{N}])", "giu")
+    : null;
 
   // Always strip internal [C#] citation tokens from displayed text — they carry
   // no meaning to a reader and clutter the prose.
@@ -53,10 +40,8 @@ export function anonymizeResults(
 
   const scrub = (input: unknown): unknown => {
     if (typeof input === "string") {
-      let out = input;
-      for (const p of patterns) out = out.replace(p, replacement);
-      out = stripCitations(out);
-      return out;
+      const out = stripCitations(input);
+      return pattern ? out.replace(pattern, () => replacement) : out;
     }
     if (Array.isArray(input)) return input.map(scrub);
     if (input && typeof input === "object") {

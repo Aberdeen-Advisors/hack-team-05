@@ -1,5 +1,6 @@
 import type { EngineName } from "@/lib/engines/run";
-import { CONTEXT_LIMIT, type StageStats } from "@/lib/engines/metrics";
+import { useState } from "react";
+import { reconcileCost, CONTEXT_LIMIT, type StageStats } from "@/lib/engines/metrics";
 
 type Stage = { status: string; stats?: StageStats };
 const n = (v: number) => v.toLocaleString("en-US");
@@ -19,6 +20,9 @@ export function RunDetails({ stages, length, matches, gaps }: {
   const complete = measured.length === rows.length && done === rows.length;
   const total = complete && measured.every(s => s.cost != null)
     ? measured.reduce((sum, s) => sum + (s.cost ?? 0), 0) : null;
+  const [receipt, setReceipt] = useState("");
+  const ledger = reconcileCost(total, receipt);
+  const resumed = measured.some(s => s.resumed);
   // Wall-clock span avoids counting parallel engines twice.
   const span = complete ? Math.max(...measured.map(s => s.started + s.elapsedMs)) -
     Math.min(...measured.map(s => s.started)) : null;
@@ -33,7 +37,9 @@ export function RunDetails({ stages, length, matches, gaps }: {
         <summary className="cursor-pointer px-4 py-3 font-medium">
           Run details <span className="ml-2 text-xs font-normal text-onyx">
             {done}/{rows.length} stages complete{span !== null && " · " + time(span) + " elapsed"}
-            {total !== null && " · " + usd(total) + " estimated"}
+            {ledger ? " · $" + ledger.billed.toFixed(4) + " Gateway (entered)" :
+              total !== null && " · " + usd(total) + " estimated for saved stages only"}
+            {resumed && !ledger && " · Resumed, check Gateway"}
             {matches !== undefined && " · " + matches + " matches · " + (gaps ?? 0) + " gaps"}
           </span>
         </summary>
@@ -54,8 +60,19 @@ export function RunDetails({ stages, length, matches, gaps }: {
           </table>
           <p className="mt-3 max-w-3xl text-xs text-onyx/80">
             Latest run of each stage, including automatic output retries. Elapsed time includes pauses between stages.
-            Token costs use standard model rates and exclude embeddings, infrastructure and earlier runs. A dash means unavailable.
+            Estimates exclude interrupted attempts, embeddings, infrastructure and earlier runs.
+            {resumed && " This run resumed. A canceled call may still be billed."}
+            {" "}Check Gateway before using any remaining budget. A dash means unavailable.
           </p>
+          <label className="mt-3 block text-xs">
+            Gateway total for this pursuit in USD, including canceled calls and embeddings (manual, unsaved)
+            <input type="text" inputMode="decimal" value={receipt} placeholder="0.0000"
+              className="ml-2 w-28 rounded border p-1" onChange={e => setReceipt(e.target.value)} />
+          </label>
+          <output className="text-xs">
+            {receipt && !ledger && "Enter a nonnegative dollar amount."}
+            {ledger && ledger.difference !== null && "Difference from saved stages in USD " + ledger.difference.toFixed(4)}
+          </output>
         </div>
       </details>
     </>
