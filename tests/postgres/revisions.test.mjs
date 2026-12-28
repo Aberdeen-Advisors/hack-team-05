@@ -168,13 +168,15 @@ test("owner sees durable progress, survives a lost response and resumes only mis
     window.confirm = () => true;
     window.EventSource = class {
       constructor() {
-        queueMicrotask(() => {
+        const replay = () => {
           const send = event => this.onmessage({data:JSON.stringify(event)});
           for (const engine of stages) if (saved.results[engine]) {
             send({type:"engine.done",engine,result:saved.results[engine],revision:1});
           }
-          send({type:"run.paused",version:saved.version,runId:saved.runId});
-        });
+          send({type:saved.results.runDone ? "run.done" : "run.paused",version:saved.version,runId:saved.runId});
+        };
+        if (saved.runId) window.replay = replay;
+        else queueMicrotask(replay);
       }
       close() {}
     };
@@ -208,6 +210,10 @@ test("owner sees durable progress, survives a lost response and resumes only mis
   await page.getByText(/Analysis paused/).waitFor();
   await page.getByText(/2\/5 stages complete/).waitFor();
   await page.evaluate(() => window.display(2));
+  await page.waitForFunction(() => typeof window.replay === "function");
+  await page.getByText("Loading saved progress…").waitFor();
+  assert.equal(await page.getByText(/0\/5 stages complete/).count(),0);
+  await page.evaluate(() => window.replay());
   const resume = page.getByRole("button",{name:"Resume analysis"});
   await page.getByText(/Saved stages loaded/).waitFor();
   assert.deepEqual(await page.evaluate(() => window.calls),["start","step","step"]);
@@ -215,4 +221,11 @@ test("owner sees durable progress, survives a lost response and resumes only mis
   await page.getByText("All 5 stages saved.").waitFor();
   assert.deepEqual(await page.evaluate(() => window.calls),["start",...Array(5).fill("step")]);
   assert.ok(await page.getByRole("button",{name:"Export Word"}).isEnabled());
+  await page.evaluate(() => { delete window.replay; window.display(3); });
+  await page.getByText("Loading saved progress…").waitFor();
+  assert.equal(await page.getByText(/0\/5 stages complete/).count(),0);
+  await page.waitForFunction(() => typeof window.replay === "function");
+  await page.evaluate(() => window.replay());
+  await page.getByText(/5\/5 stages complete/).waitFor();
+  assert.equal(await page.evaluate(() => window.calls.length),6);
 });

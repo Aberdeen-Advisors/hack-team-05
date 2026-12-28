@@ -72,3 +72,22 @@ test("Gateway session already includes billed cancellations", () => {
   assert.equal(reconcileCost(null, "0")?.difference, null);
   for (const value of ["", "-1", "NaN", "Infinity"]) assert.equal(reconcileCost(1, value), null);
 });
+
+test("retain a fixed price while still screening actual price increases", () => {
+  const protectedPrice = "A 33-year promise with no room to raise price";
+  const painPoints = [protectedPrice, "No room for a retail price increase.",
+    "Raise the retail price to $1.25.", protectedPrice + " and we propose a price increase."];
+  const results = { understand: { risksAndConstraints: ["Hold $0.99 for five years"], painPoints } } as Results;
+  const reviewed = prepareExport(results).understand!.painPoints;
+  assert.deepEqual(reviewed.slice(0, 2), painPoints.slice(0, 2));
+  for (const warning of reviewed.slice(2)) assert.match(warning, /Resolve the retail price constraint/);
+});
+
+test("a long scope uses a complete objective in the understanding banner", async () => {
+  const summary = "Present the board with a five-year plan";
+  const understand = { scope: "Long technical scope ".repeat(15), objectives: ["A","B","C","D",summary] };
+  const deck = await buildDeck({ results: { understand } as Results });
+  const text = await extractTextFromBuffer(deck, "deck.pptx");
+  assert.ok(text.includes(summary));
+  assert.ok(!text.includes("Long technical scope"));
+});

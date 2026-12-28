@@ -452,12 +452,12 @@ function understandingSlide(pptx: PptxGenJS, u: OpportunityBrief) {
     });
   });
 
-  bottomBanner(
-    s,
-    u.scope
-      ? shorten(u.scope, 160)
-      : "One RFP. One team. Aberdeen leads with the human element.",
-  );
+  // Keep qualifiers intact. Prefer an objective not already in the columns
+  // when the full scope would overflow the two-line banner.
+  const summary = [u.scope, ...(u.objectives ?? []).slice(4), ...objs]
+    .map(line => line?.replace(/\s+/g, " ").trim())
+    .find(line => line && line.length <= 160 && !/(?:…|\.{3})$/.test(line));
+  bottomBanner(s, summary || "Use the client’s objectives and constraints to evaluate each option.");
 }
 
 function shorten(s: string, max: number) {

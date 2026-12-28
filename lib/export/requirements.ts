@@ -26,10 +26,17 @@ export function constraintReview(brief?: OpportunityBrief) {
   const active = conflicts.filter(([, rule]) => restrictions.some(line => rule.test(line.replace(/\s+/g, " "))));
   return (sentence: string) => {
     const clauses = sentence.split(/[,;]|\b(?:but|however)\b/i);
-    return active.find(([, , action]) => clauses.some(clause =>
-      !/\b(?:never|not|without|avoid|reject|prohibit|cannot|won't)\b/i.test(clause)
-      && action.test(clause)
-    ))?.[0];
+    return active.find(([label, , action]) => clauses.some(clause => {
+      // Remove just the protected price phrase. A competing recommendation
+      // in the same clause still needs review.
+      const candidate = label === "retail price"
+        ? clause.replace(/\bno\s+room\s+(?:to\s+(?:raise|increase|change|lift)\s+|for\s+(?:a\s+)?)(?:the\s+)?(?:retail\s+)?price(?:\s+increase)?\b/gi, " ")
+        : clause;
+      return (
+        !/\b(?:never|not|without|avoid|reject|prohibit|cannot|won't)\b/i.test(clause)
+        && action.test(candidate)
+      );
+    }))?.[0];
   };
 }
 

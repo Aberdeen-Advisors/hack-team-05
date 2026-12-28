@@ -294,6 +294,14 @@ function WorkspaceInner({ pursuit, access }: { pursuit: PursuitRecord; access?: 
     [state],
   );
 
+  // A saved run is replayed one section at a time. Only its terminal event
+  // distinguishes an empty pursuit from a partial or complete snapshot.
+  if (access && !checkpoint && !runDone && !runError) {
+    return <p role="status" className="mx-auto max-w-6xl px-6 py-12 text-sm">
+      Loading saved progress…
+    </p>;
+  }
+
   return (
     <EditingProvider key={checkpoint?.runId ?? "initial"} revisions={access ? revisions : undefined} pursuitId={pursuit.id} streamedResults={streamedResults}>
       <WorkspaceBody
@@ -529,12 +537,12 @@ function WorkspaceBody({
           <span role="status" aria-live="polite">{analysis.message ||
             (analysis.resume ? "Saved stages loaded. Resume to generate only the missing stages." : "")}</span>
         </div>}
-        <RunDetails
+        {(!access || !runError) && <RunDetails
           stages={state}
           length={pursuit.rfp.fullText.length}
           matches={state.match.result?.matches?.length}
           gaps={state.match.result?.gaps?.length}
-        />
+        />}
         {runError && (
           <div className="flex items-center gap-2 rounded-md border border-jasper/40 bg-jasper/[0.04] px-3 py-2 text-sm text-jasper">
             <AlertCircle className="h-4 w-4 shrink-0" />
