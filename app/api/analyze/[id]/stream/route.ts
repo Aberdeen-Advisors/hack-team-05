@@ -286,7 +286,6 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   const { id } = await params;
   return guarded(pilot, async store => {
     if (req.headers.get("content-type") !== "application/json") throw Error("Denied");
-    await execute(store, id);
-    return Response.json({ ok: true });
+    return Response.json(await execute(store, id, await req.json(), req.signal));
   });
 }

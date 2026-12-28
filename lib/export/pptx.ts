@@ -470,40 +470,27 @@ function winThemeSlide(
   theme: WinStrategy["winThemes"][number],
   index: number,
 ) {
-  const s = pptx.addSlide({ masterName: "ABERDEEN" });
   const n = String(index + 1).padStart(2, "0");
-  contentTitle(s, `Win Theme ${n}`, theme.title ?? "");
-
-  const columnY = 2.2;
-  const columnH = 4.15;
-  const colW = 6.1;
-
-  // Left column — Human (Aberdeen leads with culture)
-  columnHeader(s, 0.6, columnY, colW, "The human element", TEAL);
-  angleColumnBody(s, {
-    x: 0.6,
-    y: columnY + 0.55,
-    w: colW,
-    h: columnH - 0.55,
-    accentColor: TEAL,
-    summary: theme.humanAngle?.summary,
-    bullets: theme.humanAngle?.bullets,
-  });
-
-  // Right column — Technical
-  columnHeader(s, 6.9, columnY, colW, "The technical approach", BLUE);
-  angleColumnBody(s, {
-    x: 6.9,
-    y: columnY + 0.55,
-    w: colW,
-    h: columnH - 0.55,
-    accentColor: BLUE,
-    summary: theme.technicalAngle?.summary,
-    bullets: theme.technicalAngle?.bullets,
-  });
-
-  // Chevron banner with the theme title as the key takeaway
-  bottomBanner(s, `Win theme ${n} — ${theme.title ?? ""}`);
+  const angles = [theme.humanAngle, theme.technicalAngle];
+  // Keep the two sides of the argument together. Balance overflow across pages.
+  const pages = Math.max(1, ...angles.map(a => Math.ceil((a?.bullets?.length ?? 0) / 3)));
+  for (let page = 0; page < pages; page++) {
+    const s = pptx.addSlide({ masterName: "ABERDEEN" });
+    const label = pages > 1 ? `  /  Part ${page + 1} of ${pages}` : "";
+    contentTitle(s, `Win Theme ${n}${label}`, theme.title ?? "");
+    angles.forEach((angle, side) => {
+      const bullets = angle?.bullets ?? [];
+      const cut = (part: number) => Math.ceil(part * bullets.length / pages);
+      const x = side ? 6.9 : 0.6;
+      const color = side ? BLUE : TEAL;
+      columnHeader(s, x, 2.2, 6.1, side ? "The technical approach" : "The human element", color);
+      angleColumnBody(s, {
+        x, y: 2.75, w: 6.1, h: 3.6, accentColor: color,
+        summary: angle?.summary, bullets: bullets.slice(cut(page), cut(page + 1)),
+      });
+    });
+    bottomBanner(s, `Win theme ${n} — ${theme.title ?? ""}`);
+  }
 }
 
 function angleColumnBody(
@@ -527,6 +514,7 @@ function angleColumnBody(
       y,
       w,
       h: 0.85,
+      fit: "shrink",
       fontFace: FONT,
       fontSize: 14,
       color: BLUE,
@@ -536,8 +524,8 @@ function angleColumnBody(
 
   // Bulleted headline: body rows
   const start = y + 0.95;
-  const rowH = 0.78;
-  (bullets ?? []).slice(0, 4).forEach((b, i) => {
+  const rowH = (args.h - 0.95) / Math.max(1, bullets?.length ?? 0);
+  (bullets ?? []).forEach((b, i) => {
     const rowY = start + i * rowH;
     // teal/blue square bullet
     s.addShape("rect", {
@@ -574,6 +562,7 @@ function angleColumnBody(
         y: rowY,
         w: w - 0.3,
         h: rowH,
+        fit: "shrink",
         valign: "top",
         paraSpaceAfter: 4,
       },
@@ -696,50 +685,57 @@ function approachSlide(pptx: PptxGenJS, d: SolutionBlueprint) {
  * Per the spine: "Named senior people, roles, and time commitment."
  */
 function teamSlide(pptx: PptxGenJS, d: SolutionBlueprint) {
-  const s = pptx.addSlide({ masterName: "ABERDEEN" });
-  contentTitle(
-    s,
-    "Team",
-    "Proposed team",
-    "Proposed staffing and allocations are subject to confirmation.",
-  );
+  const people = d.staffingModel ?? [];
+  // Reserve the banner area. Long roles and responsibilities wrap independently.
+  const capacity = people.some(p => p.responsibility.length > 310 || p.role.length > 60) ? 2 : 3;
+  const pages = Math.max(1, Math.ceil(people.length / capacity));
+  for (let page = 0; page < pages; page++) {
+    const staffing = people.slice(Math.ceil(page * people.length / pages), Math.ceil((page + 1) * people.length / pages));
+    const s = pptx.addSlide({ masterName: "ABERDEEN" });
+    contentTitle(
+      s,
+      "Team",
+      pages > 1 ? `Proposed team (${page + 1} of ${pages})` : "Proposed team",
+      "Proposed staffing and allocations are subject to confirmation.",
+    );
 
-  const staffing = (d.staffingModel ?? []).slice(0, 8);
-  if (!staffing.length) {
-    bottomBanner(s, "[NEEDS INPUT] Practice lead to confirm names, roles, credentials and availability.");
-    return;
-  }
-  const rows = staffing.map((p) => [
-    { text: p.role, options: { bold: true, color: BLUE } },
-    { text: p.responsibility, options: { color: ONYX } },
-    { text: `${p.allocationPct}%`, options: { color: TEAL, bold: true } },
-  ]);
+    if (!staffing.length) {
+      bottomBanner(s, "[NEEDS INPUT] Practice lead to confirm names, roles, credentials and availability.");
+      return;
+    }
+    const rows = staffing.map((p) => [
+      { text: p.role, options: { bold: true, color: BLUE } },
+      { text: p.responsibility, options: { color: ONYX } },
+      { text: `${p.allocationPct}%`, options: { color: TEAL, bold: true } },
+    ]);
 
-  s.addTable(
-    [
+    s.addTable(
       [
-        { text: "Role", options: { bold: true, color: WHITE, fill: { color: BLUE } } },
-        { text: "Responsibility", options: { bold: true, color: WHITE, fill: { color: BLUE } } },
-        { text: "Allocation", options: { bold: true, color: WHITE, fill: { color: BLUE } } },
+        [
+          { text: "Role", options: { bold: true, color: WHITE, fill: { color: BLUE } } },
+          { text: "Responsibility", options: { bold: true, color: WHITE, fill: { color: BLUE } } },
+          { text: "Allocation", options: { bold: true, color: WHITE, fill: { color: BLUE } } },
+        ],
+        ...rows,
       ],
-      ...rows,
-    ],
-    {
-      x: 0.6,
-      y: 2.5,
-      w: 12.1,
-      fontFace: FONT,
-      fontSize: 12,
-      color: ONYX,
-      border: { pt: 1, color: "E2E8F0" },
-      colW: [3, 7.5, 1.6],
-    },
-  );
+      {
+        x: 0.6,
+        y: 2.35,
+        autoPage: false,
+        w: 12.1,
+        fontFace: FONT,
+        fontSize: 12,
+        color: ONYX,
+        border: { pt: 1, color: "E2E8F0" },
+        colW: [3, 7.5, 1.6],
+      },
+    );
 
-  bottomBanner(
-    s,
-    "[NEEDS INPUT] Practice lead to confirm names, bios, credentials and availability.",
-  );
+    bottomBanner(
+      s,
+      "[NEEDS INPUT] Practice lead to confirm names, bios, credentials and availability.",
+    );
+  }
 }
 
 // Balance pages so a ninth milestone does not sit alone on a second slide.

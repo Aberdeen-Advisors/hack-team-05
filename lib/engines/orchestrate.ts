@@ -46,44 +46,16 @@ export type EngineEvent =
     }
   | { type: "run.done" };
 
-/**
- * Orchestrate all 5 engines with the dependency graph:
- *
- *   Understand ──┬─► Strategize ──┐
- *                └─► Match ───────┴─► Design ──► Create
- *
- * Understand runs alone first. Once it finishes, Strategize + Match run in
- * parallel. Once both finish, Design runs. Once Design finishes, Create runs.
- *
- * Every partial JSON chunk is streamed to the caller via `onEvent` so the UI can
- * render tabs progressively.
- */
-export async function orchestrate(
-  pursuit: PursuitRecord,
-  onEvent: (event: EngineEvent) => void | Promise<void>,
-  /**
-   * Already-completed engine results (from the cache). Engines present here
-   * are NOT re-run; their cached values feed the downstream engines. This is
-   * what makes a reconnect resume the run instead of restarting it.
-   */
-  resume: Partial<{
+type PriorResults = Partial<{
     understand: OpportunityBrief;
     strategize: WinStrategy;
     match: EvidenceMap;
     design: SolutionBlueprint;
     create: ProposalDraft;
-  }> = {},
-) {
-  const base = {
-    rfp: pursuit.rfp,
-    opportunityName: pursuit.opportunityName,
-    clientName: pursuit.clientName,
-    // Passed to every engine so cachedRetrieve can persist / replay
-    // per-pursuit Armory hits and avoid re-embedding on resume.
-    pursuitId: pursuit.id,
-  };
+  }>;
 
-  const runOne = async <T>(
+function stageRunner(onEvent: (event: EngineEvent) => void | Promise<void>, resume: PriorResults) {
+  return async <T>(
     engine: EngineName,
     launch: () => Promise<{
       stream: {
@@ -144,6 +116,60 @@ export async function orchestrate(
       return result;
     }
   };
+}
+
+// The database supplies the checkpoint. Do not accept model inputs from the browser.
+export async function generateStage(pursuit: PursuitRecord, engine: EngineName, prior: PriorResults, signal: AbortSignal) {
+  const context = { rfp: pursuit.rfp, opportunityName: pursuit.opportunityName,
+    clientName: pursuit.clientName, pursuitId: pursuit.id, signal };
+  const { understand, strategize, match, design } = prior;
+  let stats: StageStats | undefined;
+  const run = stageRunner(event => {
+    if (event.type === "engine.sources") stats = event.stats;
+  }, {});
+  const launch = {
+    understand: () => runUnderstand(context),
+    strategize: () => runStrategize({ ...context, understand }),
+    match: () => runMatch({ ...context, understand }),
+    design: () => runDesign({ ...context, understand, strategize, match }),
+    create: () => runCreate({ ...context, understand, strategize, match, design }),
+  };
+  const result = await run<object>(engine, launch[engine]);
+  return { result, stats };
+}
+
+/**
+ * Orchestrate all 5 engines with the dependency graph:
+ *
+ *   Understand ──┬─► Strategize ──┐
+ *                └─► Match ───────┴─► Design ──► Create
+ *
+ * Understand runs alone first. Once it finishes, Strategize + Match run in
+ * parallel. Once both finish, Design runs. Once Design finishes, Create runs.
+ *
+ * Every partial JSON chunk is streamed to the caller via `onEvent` so the UI can
+ * render tabs progressively.
+ */
+export async function orchestrate(
+  pursuit: PursuitRecord,
+  onEvent: (event: EngineEvent) => void | Promise<void>,
+  /**
+   * Already-completed engine results (from the cache). Engines present here
+   * are NOT re-run; their cached values feed the downstream engines. This is
+   * what makes a reconnect resume the run instead of restarting it.
+   */
+  resume: PriorResults = {},
+) {
+  const base = {
+    rfp: pursuit.rfp,
+    opportunityName: pursuit.opportunityName,
+    clientName: pursuit.clientName,
+    // Passed to every engine so cachedRetrieve can persist / replay
+    // per-pursuit Armory hits and avoid re-embedding on resume.
+    pursuitId: pursuit.id,
+  };
+
+  const runOne = stageRunner(onEvent, resume);
 
   // 1) Understand
   const understand = await runOne<OpportunityBrief>("understand", () =>

@@ -141,3 +141,78 @@ test("workspace keeps masking independent of PostgreSQL draft permissions", asyn
     {pursuitId:"fixture",version:"saved",mode:"internal",maskBuyer:true,aliases:"Driftline"},
   ]);
 });
+
+test("owner sees durable progress, survives a lost response and resumes only missing stages", async t => {
+  const bundle = await build({
+    stdin: { loader:"tsx", resolveDir:process.cwd(), contents: `
+      import { createRoot } from "react-dom/client";
+      import { Workspace } from "./components/workspace";
+      const root = createRoot(document.querySelector("main"));
+      window.display = key => root.render(<Workspace key={key}
+        pursuit={{ id:"fixture", opportunityName:"Cascadia ERP", clientName:"Cascadia",
+          rfp:{ fileName:"fixture.txt", fullText:"sample", charCount:6, jurisdiction:"private" } }}
+        access={{role:"owner",sections:[]}} />);
+      window.display(1);
+    ` }, bundle:true, write:false, jsx:"automatic", platform:"browser",
+    define:{ "process.env.NEXT_PUBLIC_SOURCE_NAMES":"undefined" },
+  });
+  const browser = await chromium.launch({ channel:"msedge", headless:true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ offline:true });
+  page.setDefaultTimeout(8000);
+  await page.setContent("<main></main>");
+  await page.evaluate(() => {
+    const stages = ["understand","strategize","match","design","create"];
+    const saved = { version:"empty", runId:null, revisions:{}, results:{runDone:false} };
+    window.calls = [];
+    window.confirm = () => true;
+    window.EventSource = class {
+      constructor() {
+        queueMicrotask(() => {
+          const send = event => this.onmessage({data:JSON.stringify(event)});
+          for (const engine of stages) if (saved.results[engine]) {
+            send({type:"engine.done",engine,result:saved.results[engine],revision:1});
+          }
+          send({type:"run.paused",version:saved.version,runId:saved.runId});
+        });
+      }
+      close() {}
+    };
+    window.fetch = async (url,opts) => {
+      if (url.endsWith("/results")) return Response.json(saved);
+      const body = JSON.parse(opts.body);
+      if (body.version !== saved.version) throw Error("Stale");
+      window.calls.push(body.kind);
+      if (body.kind === "start") {
+        saved.version = "v0";
+        saved.runId = "one";
+      } else {
+        const index = Object.keys(saved.revisions).length;
+        if (index === 1) await new Promise(resolve => {window.release = resolve;});
+        const stage = stages[index];
+        saved.revisions[stage] = 1;
+        saved.results[stage] = index === 0 ? { clientDescriptor:"Cascadia" } : {};
+        saved.results.runDone = index === 4;
+        saved.version = "v" + (index + 1);
+        if (index === 1) throw Error("Response lost after commit");
+      }
+      return Response.json(saved);
+    };
+  });
+  await page.addScriptTag({ content:bundle.outputFiles[0].text });
+  await page.getByRole("button",{name:"Start new analysis"}).click();
+  await page.getByText("1/5 saved · Running Strategize…").waitFor();
+  assert.ok(await page.getByRole("button",{name:"Analyzing…"}).isDisabled());
+  assert.ok(await page.getByRole("button",{name:"Export Word"}).isDisabled());
+  await page.evaluate(() => window.release());
+  await page.getByText(/Analysis paused/).waitFor();
+  await page.getByText(/2\/5 stages complete/).waitFor();
+  await page.evaluate(() => window.display(2));
+  const resume = page.getByRole("button",{name:"Resume analysis"});
+  await page.getByText(/Saved stages loaded/).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.calls),["start","step","step"]);
+  await resume.click();
+  await page.getByText("All 5 stages saved.").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.calls),["start",...Array(5).fill("step")]);
+  assert.ok(await page.getByRole("button",{name:"Export Word"}).isEnabled());
+});

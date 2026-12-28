@@ -49,8 +49,9 @@ export async function replay(store: Store, id: string) {
             return;
           }
         }
-        controller.enqueue(encode(state.results.runDone ? { type: "run.done" } :
-          { type: "run.error", error: "Analysis is not complete." }));
+        controller.enqueue(encode({
+          type: state.results.runDone ? "run.done" : "run.paused", version, runId: state.runId,
+        }));
         controller.close();
       } catch {
         controller.close();

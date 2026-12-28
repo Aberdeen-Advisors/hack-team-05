@@ -488,19 +488,21 @@ test("owner alone can request execution or reset, with no loss of the earlier ru
   assert.ok((await owner.loadPursuit(pursuitId))?.rfp.fullText.includes("synthetic"));
   await owner.manage(pursuitId, { kind: "contributor", target: writer });
   let starts = 0;
-  const fake: Parameters<typeof execute>[2] = async (_, emit) => {
+  const fake: NonNullable<Parameters<typeof execute>[4]> = async () => {
     starts++;
-    await emit({ type: "engine.done", engine: "design", result: scenarios[0].results.design });
-    await emit({ type: "engine.sources", engine: "design", sources: [] });
+    return { result: { clientDescriptor: "Synthetic" }, stats: undefined };
   };
+  const signal = new AbortController().signal;
+  const start = { kind: "start", version: (await owner.current(pursuitId)).version };
   acting = writer;
-  await assert.rejects(execute(storeFor(pool, writer), pursuitId, fake));
+  await assert.rejects(execute(storeFor(pool, writer), pursuitId, start, signal, fake));
   assert.equal((await reset.POST(request({}), context(pursuitId))).status, 404);
   assert.equal(starts, 0);
-  await execute(owner, pursuitId, fake);
-  assert.equal(starts, 1);
-  assert.ok((await owner.current(pursuitId)).results.design);
   acting = alice;
+  const state = await execute(owner, pursuitId, start, signal, fake);
+  await execute(owner, pursuitId, { kind: "step", version: state.version }, signal, fake);
+  assert.equal(starts, 1);
+  assert.ok((await owner.current(pursuitId)).results.understand);
   assert.equal((await reset.POST(request({}), context())).status, 200);
   assert.deepEqual((await owner.current(shared.id)).results, { runDone: false });
   assert.ok((await owner.loadCachedResults(shared.id, runId))?.runDone);
@@ -870,4 +872,66 @@ test("saved PostgreSQL stages replay costs and export named or masked without br
   }
   assert.deepEqual(await owner.current(id),state);
   assert.equal((await owner.audit(id)).filter(e => e.action.startsWith("export.")).length,4);
+});
+
+test("stage checkpoints survive interruption, reject duplicates and resume without repeating saved work", async () => {
+  const { execute } = await import("../../lib/pursuit/execute");
+  const { replay } = await import("../../lib/pursuit/runtime");
+  const id = randomUUID(), owner = storeFor(pool, alice);
+  await owner.savePursuit({ ...fixture, id });
+  const start = { kind: "start", version: (await owner.current(id)).version };
+  const signal = new AbortController().signal;
+  const initial = await execute(owner, id, start, signal);
+  const step = (version: string) => ({ kind: "step", version });
+  await assert.rejects(execute(owner, id, start, signal), /Stale/);
+  const calls: string[] = [];
+  const run: NonNullable<Parameters<typeof execute>[4]> = async (_, engine, prior) => {
+    calls.push(engine);
+    if (engine !== "understand") assert.ok(prior.understand);
+    return { result: { name: engine }, stats: undefined };
+  };
+  const first = await execute(owner, id, step(initial.version), signal, run);
+  await assert.rejects(execute(owner, id, step(initial.version), signal, run), /Stale/);
+  await assert.rejects(execute(owner, id, { ...step(first.version), results: {} }, signal, run));
+  const aborted = new AbortController();
+  await assert.rejects(execute(owner, id, step(first.version), aborted.signal, async (_, engine) => {
+    assert.equal(engine, "strategize");
+    aborted.abort();
+    return { result: { incomplete: true }, stats: undefined };
+  }));
+  assert.equal((await owner.current(id)).version, first.version);
+  const stream = await (await replay(owner, id)).text();
+  assert.match(stream, /run.paused/);
+  assert.match(stream, /"engine":"understand"/);
+  const next = await execute(owner, id, step(first.version), signal, async (...args) => {
+    await assert.rejects(execute(storeFor(pool, alice), id, step(first.version), signal, run), /in progress/);
+    return run(...args);
+  });
+  let state = next;
+  for (let n = 0; n < 3; n++) state = await execute(owner, id, step(state.version), signal, run);
+  assert.ok(state.results.runDone);
+  assert.equal(state.runId, initial.runId);
+  await execute(owner, id, step(state.version), signal, run);
+  assert.deepEqual(calls, ["understand", "strategize", "match", "design", "create"]);
+  assert.equal((await owner.audit(id)).filter(row => row.action === "section.generated").length, 5);
+});
+
+test("a reset or loss of owner access during generation discards the late result", async () => {
+  const { execute } = await import("../../lib/pursuit/execute");
+  const id = randomUUID(), owner = storeFor(pool, alice), signal = new AbortController().signal;
+  await owner.savePursuit({ ...fixture, id });
+  const advance = async (interrupt: () => Promise<unknown>) => {
+    const state = await execute(owner, id, { kind: "start", version: (await owner.current(id)).version }, signal);
+    return execute(owner, id, { kind: "step", version: state.version }, signal, async () => {
+      await interrupt();
+      return { result: { late: true }, stats: undefined };
+    });
+  };
+  await assert.rejects(advance(() => owner.beginRun(id, "reset")), /Stale/);
+  try {
+    await assert.rejects(advance(() => admin.query("update pursuit.pilots set active=false where subject=$1", [alice])), /Denied/);
+  } finally {
+    await admin.query("update pursuit.pilots set active=true where subject=$1", [alice]);
+  }
+  assert.equal((await admin.query("select * from pursuit.stage_attempts where pursuit_id=$1", [id])).rowCount, 0);
 });

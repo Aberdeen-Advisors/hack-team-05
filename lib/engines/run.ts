@@ -44,6 +44,7 @@ export type EngineName =
   | "create";
 
 export type EngineContext = {
+  signal?: AbortSignal;
   rfp: ParsedRfp;
   opportunityName?: string;
   clientName?: string;
@@ -117,9 +118,11 @@ function runEngine<T>(args: {
    * Opus 5 both support far higher, so the cost impact is only paid when
    * usage actually approaches it.
    */
+  signal?: AbortSignal;
   maxOutputTokens?: number;
 }) {
   return streamObject({
+    abortSignal: args.signal,
     model: gateway.languageModel(pursuitModel()),
     schema: args.schema,
     system: args.system,
@@ -293,6 +296,7 @@ export async function runUnderstand(ctx: EngineContext) {
 
   return {
     stream: runEngine({
+      signal: ctx.signal,
       schema: opportunityBriefSchema,
       system: ABERDEEN_SYSTEM_PROMPT,
       cachedPrefix: rfpBlock(ctx.rfp, ctx.opportunityName, ctx.clientName),
@@ -339,6 +343,7 @@ export async function runStrategize(
 
   return {
     stream: runEngine({
+      signal: ctx.signal,
       schema: winStrategySchema,
       system: ABERDEEN_SYSTEM_PROMPT,
       cachedPrefix: rfpBlock(ctx.rfp, ctx.opportunityName, ctx.clientName),
@@ -385,6 +390,7 @@ export async function runMatch(
 
   return {
     stream: runEngine({
+      signal: ctx.signal,
       schema: evidenceMapSchema,
       system: ABERDEEN_SYSTEM_PROMPT,
       cachedPrefix: rfpBlock(ctx.rfp, ctx.opportunityName, ctx.clientName),
@@ -445,6 +451,7 @@ export async function runDesign(
 
   return {
     stream: runEngine({
+      signal: ctx.signal,
       schema: solutionBlueprintSchema,
       system: ABERDEEN_SYSTEM_PROMPT,
       cachedPrefix: rfpBlock(ctx.rfp, ctx.opportunityName, ctx.clientName),
@@ -509,6 +516,7 @@ export async function runCreate(
 
   return {
     stream: runEngine({
+      signal: ctx.signal,
       schema: proposalDraftSchema,
       system: ABERDEEN_SYSTEM_PROMPT,
       cachedPrefix: rfpBlock(ctx.rfp, ctx.opportunityName, ctx.clientName),

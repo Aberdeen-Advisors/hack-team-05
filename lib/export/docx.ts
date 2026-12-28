@@ -28,6 +28,8 @@ const JADE = brand.colors.jade.replace("#", "");
 
 const H1 = (text: string) =>
   new Paragraph({
+    keepNext: true,
+    keepLines: true,
     heading: HeadingLevel.HEADING_1,
     spacing: { before: 400, after: 120 },
     children: [
@@ -43,6 +45,8 @@ const H1 = (text: string) =>
 
 const H2 = (text: string) =>
   new Paragraph({
+    keepNext: true,
+    keepLines: true,
     heading: HeadingLevel.HEADING_2,
     spacing: { before: 260, after: 100 },
     children: [
@@ -328,6 +332,8 @@ const BUILDERS: Record<string, SectionBuilder> = {
     }
     const rows: TableRow[] = [
       new TableRow({
+        cantSplit: true,
+        tableHeader: true,
         children: ["#", "Deliverable"].map(
           (h, idx) =>
             new TableCell({
@@ -337,6 +343,7 @@ const BUILDERS: Record<string, SectionBuilder> = {
               },
               children: [
                 new Paragraph({
+                  keepNext: true,
                   children: [
                     new TextRun({
                       text: h,
@@ -355,6 +362,7 @@ const BUILDERS: Record<string, SectionBuilder> = {
       ...deliverables.map(
         d =>
           new TableRow({
+            cantSplit: true,
             children: [d.id || "?", d.title].map(
               (v, idx) =>
                 new TableCell({
@@ -399,6 +407,8 @@ const BUILDERS: Record<string, SectionBuilder> = {
     }
     const rows: TableRow[] = [
       new TableRow({
+        cantSplit: true,
+        tableHeader: true,
         children: ["Role", "Responsibility", "Allocation"].map(
           (h, idx) =>
             new TableCell({
@@ -408,6 +418,7 @@ const BUILDERS: Record<string, SectionBuilder> = {
               },
               children: [
                 new Paragraph({
+                  keepNext: true,
                   children: [
                     new TextRun({
                       text: h,
@@ -426,6 +437,7 @@ const BUILDERS: Record<string, SectionBuilder> = {
       ...staffing.map(
         (s) =>
           new TableRow({
+            cantSplit: true,
             children: [s.role, s.responsibility, `${s.allocationPct}%`].map(
               (v, idx) =>
                 new TableCell({
@@ -480,6 +492,8 @@ const BUILDERS: Record<string, SectionBuilder> = {
     }
     const rows: TableRow[] = [
       new TableRow({
+        cantSplit: true,
+        tableHeader: true,
         children: ["Week", "Milestone"].map(
           (h, idx) =>
             new TableCell({
@@ -489,6 +503,7 @@ const BUILDERS: Record<string, SectionBuilder> = {
               },
               children: [
                 new Paragraph({
+                  keepNext: true,
                   children: [
                     new TextRun({
                       text: h,
@@ -507,6 +522,7 @@ const BUILDERS: Record<string, SectionBuilder> = {
       ...milestones.map(
         (m) =>
           new TableRow({
+            cantSplit: true,
             children: [m.weekOffset, m.milestone].map(
               (v, idx) =>
                 new TableCell({
@@ -558,12 +574,15 @@ const BUILDERS: Record<string, SectionBuilder> = {
       blocks.push(H2("Evaluation-criteria crosswalk"));
       const rows: TableRow[] = [
         new TableRow({
+          cantSplit: true,
+          tableHeader: true,
           children: ["Client-stated criterion", "Where addressed", "Proof point"].map(
             (h) =>
               new TableCell({
                 width: { size: 33, type: WidthType.PERCENTAGE },
                 children: [
                   new Paragraph({
+                    keepNext: true,
                     children: [
                       new TextRun({
                         text: h,
@@ -582,6 +601,7 @@ const BUILDERS: Record<string, SectionBuilder> = {
         ...criteria.map(
           (c) =>
             new TableRow({
+              cantSplit: true,
               children: [
                 c,
                 needsInput("map to section", "engagement lead"),
@@ -656,12 +676,15 @@ const BUILDERS: Record<string, SectionBuilder> = {
     const colWidths = [8, 44, 12, 12, 24];
     const rows: TableRow[] = [
       new TableRow({
+        cantSplit: true,
+        tableHeader: true,
         children: headers.map(
           (h, idx) =>
             new TableCell({
               width: { size: colWidths[idx], type: WidthType.PERCENTAGE },
               children: [
                 new Paragraph({
+                  keepNext: true,
                   children: [
                     new TextRun({
                       text: h,
@@ -680,6 +703,7 @@ const BUILDERS: Record<string, SectionBuilder> = {
       ...r.understand.requirements.map(
         (req) =>
           new TableRow({
+            cantSplit: true,
             children: [
               req.id,
               req.requirement,
@@ -718,10 +742,12 @@ const BUILDERS: Record<string, SectionBuilder> = {
       ["Acknowledge / Confirm", "Explicitly confirm Aberdeen can comply with the condition."],
       ["Deliverable if Awarded", "Something Aberdeen would actually produce during the engagement."],
     ];
-    for (const [action, meaning] of legend) {
+    for (const [index, [action, meaning]] of legend.entries()) {
       blocks.push(
         new Paragraph({
-          spacing: { after: 60 },
+          keepLines: true,
+          keepNext: index < legend.length - 1,
+          spacing: { after: 40 },
           children: [
             new TextRun({
               text: `${action}: `,

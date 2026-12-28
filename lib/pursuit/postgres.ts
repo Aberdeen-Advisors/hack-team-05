@@ -91,22 +91,27 @@ class PostgresPursuitStore {
     }
   }
 
+  private async authorize(db: ScopedClient, id: string, action: AccessRequest["action"], sectionId?: string) {
+    if (this.until <= Date.now()) throw Error("Pilot session expired");
+    const pilot = { owner: this.subject, until: this.until, admin: false };
+    const allowed = await canAccessPursuit(pilot, { pursuitId: id, action, sectionId }, async () => {
+      const { rows } = await db.query(
+        `select subject,role,active,pursuit_id as "pursuitId",true as "pilotAssigned",
+           array(select section_key from pursuit.assignments where pursuit_id=$1 and subject=$2) as sections
+         from pursuit.members where pursuit_id=$1 and subject=$2`, [id, this.subject]);
+      return rows[0] ?? null;
+    });
+    if (!allowed) throw Error("Denied");
+    if (action === "view" || action === "verifyEvidence") {
+      await db.query("select pursuit.record_access($1,$2)", [id, action]);
+    }
+  }
+
   private async access<T>(id: string, action: AccessRequest["action"],
     operation: (db: ScopedClient) => Promise<T>, sectionId?: string): Promise<T> {
     return this.transaction(async db => {
       await db.query("select pg_advisory_xact_lock(hashtextextended($1::uuid::text,0))", [id]);
-      const pilot = { owner: this.subject, until: this.until, admin: false };
-      const allowed = await canAccessPursuit(pilot, { pursuitId: id, action, sectionId }, async () => {
-        const { rows } = await db.query(
-          `select subject,role,active,pursuit_id as "pursuitId",true as "pilotAssigned",
-             array(select section_key from pursuit.assignments where pursuit_id=$1 and subject=$2) as sections
-           from pursuit.members where pursuit_id=$1 and subject=$2`, [id, this.subject]);
-        return rows[0] ?? null;
-      });
-      if (!allowed) throw Error("Denied");
-      if (action === "view" || action === "verifyEvidence") {
-        await db.query("select pursuit.record_access($1,$2)", [id, action]);
-      }
+      await this.authorize(db, id, action, sectionId);
       return operation(db);
     });
   }
@@ -196,7 +201,7 @@ class PostgresPursuitStore {
 
   private async latest(db: ScopedClient, id: string) {
     const { rows } = await db.query(
-      `select r.id,b.id as snapshot_id,s.section_key as engine,s.revision,s.content as result,
+      `select r.id,r.input_version,b.id as snapshot_id,s.section_key as engine,s.revision,s.content as result,
          (select u.stats from pursuit.stage_attempts a
           left join pursuit.usage u using(pursuit_id,attempt_id)
           where a.pursuit_id=$1 and a.run_id=r.id and a.engine=s.section_key
@@ -217,11 +222,13 @@ class PostgresPursuitStore {
     results.runDone = stages.every(stage => !!results[stage]);
     const snapshotId: string | null = rows[0]?.snapshot_id ?? null;
     const version = createHash("sha256").update(JSON.stringify([id, rows[0]?.id, snapshotId])).digest("hex");
-    return { results, revisions, snapshotId, version };
+    return { results, revisions, snapshotId, version, runId: (rows[0]?.id ?? null) as string | null,
+      inputVersion: Number(rows[0]?.input_version ?? 0) };
   }
 
-  async beginRun(id: string, action: "execute" | "reset") {
+  async beginRun(id: string, action: "execute" | "reset", expectedVersion?: string) {
     return this.access(id, action, async db => {
+      if (expectedVersion && (await this.latest(db, id)).version !== expectedVersion) throw Error("Stale run");
       const runId = randomUUID();
       const { rows } = await db.query(
         `insert into pursuit.runs(pursuit_id,id,input_version,started_at)
@@ -299,7 +306,7 @@ class PostgresPursuitStore {
   }
 
   async saveStage(id: string, command: StageCommit): Promise<void> {
-    const { runId, inputVersion, commandId, engine, result, sources, stats } = command;
+    const { runId, inputVersion } = command;
     await this.transaction(async db => {
       await db.query(
         "select pg_advisory_xact_lock(hashtextextended($1::uuid::text,0))", [id]);
@@ -310,23 +317,56 @@ class PostgresPursuitStore {
         "select 1 from pursuit.runs where pursuit_id=$1 and id=$2 and input_version=$3",
         [id, runId, inputVersion]);
       if (!run.rowCount) throw Error("Run input conflict");
-      const values = [id, runId, commandId, engine, JSON.stringify(result), JSON.stringify(sources), command.baseRevision];
-      const inserted = await db.query(
-        `insert into pursuit.stage_attempts(pursuit_id,run_id,command_id,engine,result,sources,base_revision)
-         values ($1,$2,$3,$4,$5,$6,$7) on conflict (pursuit_id,command_id) do nothing returning attempt_id`,
-        values);
-      if (!inserted.rowCount) {
-        const same = await db.query(
-          `select 1 from pursuit.stage_attempts a left join pursuit.usage u using(pursuit_id,attempt_id)
-           where a.pursuit_id=$1 and a.run_id=$2 and a.command_id=$3 and a.engine=$4
-           and a.result=$5::jsonb and a.sources=$6::jsonb and a.base_revision=$7 and u.stats is not distinct from $8::jsonb`,
-          [...values, JSON.stringify(stats)]);
-        if (!same.rowCount) throw Error("Stage command conflict");
-        return;
-      }
-      if (stats) await db.query(
-        "insert into pursuit.usage(pursuit_id,attempt_id,stats) values ($1,$2,$3)",
-        [id, inserted.rows[0].attempt_id, JSON.stringify(stats)]);
+      await this.insertStage(db, id, command);
+    });
+  }
+
+  private async insertStage(db: ScopedClient, id: string, command: StageCommit) {
+    const { runId, commandId, engine, result, sources, stats } = command;
+    const values = [id, runId, commandId, engine, JSON.stringify(result), JSON.stringify(sources), command.baseRevision];
+    const inserted = await db.query(
+      `insert into pursuit.stage_attempts(pursuit_id,run_id,command_id,engine,result,sources,base_revision)
+       values ($1,$2,$3,$4,$5,$6,$7) on conflict (pursuit_id,command_id) do nothing returning attempt_id`,
+      values);
+    if (!inserted.rowCount) {
+      const same = await db.query(
+        `select 1 from pursuit.stage_attempts a left join pursuit.usage u using(pursuit_id,attempt_id)
+         where a.pursuit_id=$1 and a.run_id=$2 and a.command_id=$3 and a.engine=$4
+         and a.result=$5::jsonb and a.sources=$6::jsonb and a.base_revision=$7 and u.stats is not distinct from $8::jsonb`,
+        [...values, JSON.stringify(stats)]);
+      if (!same.rowCount) throw Error("Stage command conflict");
+      return;
+    }
+    if (stats) await db.query(
+      "insert into pursuit.usage(pursuit_id,attempt_id,stats) values ($1,$2,$3)",
+      [id, inserted.rows[0].attempt_id, JSON.stringify(stats)]);
+  }
+
+  // Only the stage lock spans generation. Reads, edits and revocation use the
+  // ordinary pursuit lock, acquired here only for the final recheck and write.
+  async advance(id: string, version: string, generate: (pursuit: PursuitRecord, engine: Stage,
+    prior: CachedResults) => Promise<{ result: object; stats?: StageStats }>) {
+    return this.transaction(async db => {
+      await this.authorize(db, id, "execute");
+      const lock = await db.query(
+        "select pg_try_advisory_xact_lock(hashtextextended('stage:' || $1::uuid::text,0)) as acquired", [id]);
+      if (!lock.rows[0].acquired) throw Error("Stage already in progress");
+      const before = await this.latest(db, id);
+      const { runId, inputVersion, results } = before;
+      if (!runId || before.version !== version) throw Error("Stale run");
+      const engine = stages.find(stage => !results[stage]);
+      if (!engine) return before;
+      const pursuit = await this.readPursuit(db, id);
+      if (!pursuit) throw Error("Denied");
+      // Bound orphan lock lifetime even if the worker disappears mid-request.
+      await db.query("set local idle_in_transaction_session_timeout = '270s'");
+      const generated = await generate(pursuit, engine, results);
+      await db.query("select pg_advisory_xact_lock(hashtextextended($1::uuid::text,0))", [id]);
+      await this.authorize(db, id, "execute");
+      if ((await this.latest(db, id)).version !== version) throw Error("Stale run");
+      await this.insertStage(db, id, { runId, inputVersion, commandId: randomUUID(), engine,
+        baseRevision: 0, sources: [], ...generated });
+      return this.latest(db, id);
     });
   }
 

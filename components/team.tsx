@@ -22,13 +22,11 @@ export function Team({ id, role }: { id: string; role: string }) {
     setMessage("");
     try {
       if (command) {
-        const run = command.kind === "execute";
-        const res = await fetch(run ? `/api/analyze/${id}/stream` : url, {
+        const res = await fetch(url, {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify(command),
         });
         if (!res.ok) throw Error();
-        if (run) return window.location.reload();
         router.refresh();
       }
       const roster = await fetch(url, { cache: "no-store" });
@@ -45,7 +43,7 @@ export function Team({ id, role }: { id: string; role: string }) {
   return <details className="rounded-lg border p-4 text-sm" onToggle={event => {
     if (event.currentTarget.open) void update();
   }}>
-    <summary className="cursor-pointer font-semibold">Pursuit team and analysis · {role}</summary>
+    <summary className="cursor-pointer font-semibold">Pursuit team · {role}</summary>
     <p role="status">{busy ? "Working…" : message}</p>
     {team && <fieldset disabled={busy} className="mt-3 grid gap-3 break-words [&_button]:underline [&_input]:border [&_input]:p-1">
       <ul>{team.members.map(m => <li key={m.subject}>{m.role} · {m.subject}</li>)}</ul>
@@ -80,11 +78,6 @@ export function Team({ id, role }: { id: string; role: string }) {
           </>}
           <button>Apply</button>
         </form>
-        <button className="justify-self-start" onClick={() => {
-          if (confirm("Start new analysis without Armory retrieval? The previous run will be retained.")) {
-            void update({ kind: "execute" });
-          }
-        }}>Start new analysis</button>
       </>}
       <ul>{team.comments.map(c => <li key={c.id}>{c.author} · {c.body}</li>)}</ul>
       <form className="flex gap-2" onSubmit={event => {
