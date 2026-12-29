@@ -1,3 +1,4 @@
+import { denied, relational } from "@/lib/pursuit/runtime";
 import { currentPilot } from "@/lib/auth/server";
 import { NextResponse } from "next/server";
 import { syncArmory } from "@/lib/armory/sync";
@@ -13,6 +14,7 @@ export const dynamic = "force-dynamic";
 export async function POST() {
   const pilot = await currentPilot();
   if (!pilot) return Response.json({ error: "Sign in required" }, { status: 401 });
+  if (relational()) return denied();
   if (!pilot.admin) return Response.json({ error: "Admin required" }, { status: 403 });
   try {
     const result = await syncArmory({ kind: "sharepoint" });

@@ -48,7 +48,7 @@ const HEADING_PATTERNS = {
     /rfp calendar/i,
   ],
   termsAndConditions: [
-    /terms and conditions/i,
+    /\bterms\s+(?:and|&)\s+conditions\b/i,
     /general conditions/i,
     /contract terms/i,
     /insurance requirements/i,
@@ -70,6 +70,17 @@ function sliceSection(text: string, patterns: RegExp[]): string {
     }
   }
   return "";
+}
+
+function termsSection(text: string): string {
+  const section = sliceSection(text, HEADING_PATTERNS.termsAndConditions);
+  // Keep numbered subclauses (8.1 etc.) with the parent section.
+  const heading = text.match(/(?:^|\n)[ \t]*(\d+)[.)]\s+terms\s+(?:and|&)\s+conditions\b/i);
+  const parent = Number(heading?.[1]);
+  for (const next of section.matchAll(/\n[ \t]*(?:(\d+)[.)]\s+[A-Z]|(?:Appendix|Exhibit)\s+[A-Z0-9]\b)/g)) {
+    if (!next[1] || Number(next[1]) > parent) return section.slice(0, next.index).trimEnd();
+  }
+  return section;
 }
 
 function guessJurisdiction(text: string): ParsedRfp["jurisdiction"] {
@@ -111,10 +122,7 @@ export async function parseRfp(
         HEADING_PATTERNS.evaluationCriteria,
       ),
       timeline: sliceSection(fullText, HEADING_PATTERNS.timeline),
-      termsAndConditions: sliceSection(
-        fullText,
-        HEADING_PATTERNS.termsAndConditions,
-      ),
+      termsAndConditions: termsSection(fullText),
     },
     jurisdiction: guessJurisdiction(fullText),
   };

@@ -23,6 +23,8 @@ for (const enabled of [false, true]) {
       assert.equal(new URL(res.headers.get("location"), origin).pathname, enabled ? "/signin" : "/setup");
     }
     for (const [method, path] of [
+      ["GET","pursuit/example/history"],["POST","pursuit/example/history"],
+      ["POST","pursuit/example/team"],["GET","pursuit/example/team"],["POST","analyze/example/stream"],
       ["POST","analyze"],["GET","analyze/example/stream"],["POST","export/docx"],
       ["POST","export/pptx"],["GET","armory/search"],["POST","armory/sync"],
       ["GET","pursuit/example/results"],["PATCH","pursuit/example/results"],["POST","pursuit/example/reset"],

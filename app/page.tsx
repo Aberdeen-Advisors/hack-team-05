@@ -38,8 +38,8 @@ const GUARDRAILS = [
     Icon: Bookmark,
   },
   {
-    title: "Anonymized clients",
-    body: 'Real names become descriptors — "a $1B healthcare firm" — in every output and export.',
+    title: "Prior-client privacy",
+    body: 'Prior clients use descriptors. The buyer is named by default and can be masked in both exports.',
     Icon: UserMinus2,
   },
 ];
@@ -77,7 +77,7 @@ export default async function Home() {
               </span>
               , retrieves the strongest evidence from the Armory, and drafts
               win themes, an evidence map, a proposal starter, and an on-brand
-              executive deck — grounded, cited, anonymized.
+              executive deck — grounded in cited evidence.
             </p>
             <div className="flex flex-wrap items-center gap-6">
               <a
@@ -164,7 +164,7 @@ export default async function Home() {
             <p className="max-w-2xl text-sm font-light leading-relaxed text-onyx/80">
               Each engine composes its own retrieval query against the Armory
               and streams into the workspace. Every claim about Aberdeen is
-              grounded, anonymized, and cited.
+              grounded in cited evidence.
             </p>
           </div>
 
@@ -324,7 +324,7 @@ export default async function Home() {
             {/* 6th tile: Guardrails */}
             <Tile
               tone="navy"
-              title="Grounded. Anonymized. Cited."
+              title="Evidence and privacy"
               description="Three guardrails on every claim the copilot makes about Aberdeen or the client."
             >
               <div className="flex flex-col gap-3">

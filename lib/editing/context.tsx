@@ -48,6 +48,7 @@ type EditingContextValue = {
   ) => void;
   /** Discard local edits for an engine and reset to the streamed result. */
   resetEngine: (engine: EngineName) => void;
+  applyRevision: (engine: EngineName, revision: number, content: Record<string, unknown>) => void;
 };
 
 const EditingContext = createContext<EditingContextValue | null>(null);
@@ -68,10 +69,12 @@ export function useEditing(): EditingContextValue {
 export function EditingProvider({
   pursuitId,
   streamedResults,
+  revisions,
   children,
 }: {
   pursuitId: string;
   streamedResults: EngineResults;
+  revisions?: Partial<Record<EngineName, number>>;
   children: ReactNode;
 }) {
   const [editMode, setEditMode] = useState(false);
@@ -99,6 +102,10 @@ export function EditingProvider({
     });
   }, [streamedResults]);
 
+  const saved = useRef<Partial<Record<EngineName, number>>>({});
+  const pending = useRef<Partial<Record<EngineName, Promise<void>>>>({});
+  const outstanding = useRef(0);
+  const failed = useRef(new Set<EngineName>());
   const persist = useCallback(
     async (engine: EngineName, result: unknown) => {
       setSaveState("saving");
@@ -106,35 +113,45 @@ export function EditingProvider({
         const res = await fetch(`/api/pursuit/${pursuitId}/results`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ engine, result }),
+          body: JSON.stringify({ engine, result,
+            baseRevision: saved.current[engine] ?? revisions?.[engine] }),
         });
+        if (res.status === 409) {
+          throw Error("Another edit was saved. Your proposal is retained. Open revision history to compare.");
+        }
         if (!res.ok) {
           const t = await res.text().catch(() => "");
           throw new Error(t || `HTTP ${res.status}`);
         }
-        setSaveState("saved");
+        if (revisions) saved.current[engine] = (await res.json()).revision;
+        failed.current.delete(engine);
         // Fade the "saved" indicator after a beat.
         setTimeout(() => setSaveState((s) => (s === "saved" ? "idle" : s)), 1500);
       } catch (err) {
-        console.error("[edits.persist] failed", err);
-        setSaveState("error");
+        failed.current.add(engine);
         toast.error(
           err instanceof Error ? `Save failed: ${err.message}` : "Save failed",
         );
+      } finally {
+        outstanding.current--;
+        setSaveState(outstanding.current ? "saving" : failed.current.size ? "error" : "saved");
       }
     },
-    [pursuitId],
+    [pursuitId, revisions],
   );
 
   const scheduleSave = useCallback(
     (engine: EngineName, result: unknown) => {
       if (debounceTimers.current[engine]) {
         clearTimeout(debounceTimers.current[engine]);
+      } else {
+        outstanding.current++;
       }
       // 600ms debounce — long enough to batch rapid keystrokes-then-blur,
       // short enough that a partner clicking away sees "Saved" quickly.
       debounceTimers.current[engine] = setTimeout(() => {
-        persist(engine, result);
+        const previous = pending.current[engine] ?? Promise.resolve();
+        pending.current[engine] = previous.then(() => persist(engine, result));
         delete debounceTimers.current[engine];
       }, 600);
     },
@@ -146,6 +163,7 @@ export function EditingProvider({
       engine: EngineName,
       updater: T | ((prev: T | undefined) => T),
     ) {
+      setSaveState("saving");
       setEdits((prev) => {
         const current = prev[engine] as T | undefined;
         const nextResult =
@@ -184,6 +202,13 @@ export function EditingProvider({
       edits,
       updateEngine,
       resetEngine,
+      applyRevision(engine, revision, content) {
+        saved.current[engine] = revision;
+        dirtyEngines.current.add(engine);
+        failed.current.delete(engine);
+        setEdits(previous => ({ ...previous, [engine]: content }));
+        setSaveState(failed.current.size ? "error" : "saved");
+      },
     }),
     [editMode, saveState, edits, updateEngine, resetEngine],
   );

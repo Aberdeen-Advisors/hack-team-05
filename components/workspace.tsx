@@ -1,6 +1,10 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { RevisionHistory } from "./revision-history";
+import { LocalJobs } from "./local-jobs";
+import { RunDetails } from "./run-details";
+import type { StageStats } from "@/lib/engines/metrics";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
   CircleDashed,
@@ -39,6 +43,7 @@ type EngineState<T> = {
   result?: T;
   error?: string;
   sources?: EngineSource[];
+  stats?: StageStats;
 };
 
 type RunState = {
@@ -73,23 +78,43 @@ const VALID_TABS: EngineName[] = [
   "create",
 ];
 
-export function Workspace({ pursuit }: { pursuit: PursuitRecord }) {
+type Checkpoint = { version: string; runId: string | null };
+type SavedStep = Checkpoint & {
+  results: Partial<Record<EngineName, unknown>> & { runDone: boolean; stats?: Partial<Record<EngineName, StageStats>> };
+  revisions: Partial<Record<EngineName, number>>;
+};
+type Analysis = { busy: boolean; resume: boolean; message: string; start: () => void };
+
+type Access = { role: string; sections: string[] };
+
+export function Workspace({ pursuit, access, localJobs, section }: { pursuit: PursuitRecord; access?: Access; localJobs?: boolean; section?:EngineName }) {
+  if (localJobs && access?.role === "owner") return <LocalJobs id={pursuit.id}>
+    {(version, locked) => <WorkspaceInner section={section} key={version} pursuit={pursuit} access={access} locked={locked} />}
+  </LocalJobs>;
   return (
-    <WorkspaceInner pursuit={pursuit} />
+    <WorkspaceInner section={section} pursuit={pursuit} access={access} />
   );
 }
 
-function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
+function WorkspaceInner({ pursuit, access, locked, section }: { pursuit: PursuitRecord; access?: Access; locked?: boolean; section?:EngineName }) {
   const [state, setState] = useState<RunState>(INITIAL);
   const [activeTab, setActiveTab] = useState<EngineName>("understand");
+  const [revisions, setRevisions] = useState<Partial<Record<EngineName, number>>>({});
   const [runDone, setRunDone] = useState(false);
+
+  const [checkpoint, setCheckpoint] = useState<Checkpoint>();
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const active = useRef<AbortController | null>(null);
+  useEffect(() => () => active.current?.abort(), [pursuit.id]);
 
   // Pick up initial tab from URL hash (e.g., /workspace/xyz#strategize).
   // Runs after hydration so it works with SSR-rendered pages.
   useEffect(() => {
     const h = window.location.hash.replace("#", "");
     if (VALID_TABS.includes(h as EngineName)) {
-      setActiveTab(h as EngineName);
+      const frame = requestAnimationFrame(() => setActiveTab(h as EngineName));
+      return () => cancelAnimationFrame(frame);
     }
   }, []);
 
@@ -110,22 +135,25 @@ function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
             }
           | {
               type: "engine.done";
+              revision?: number;
+              stats?: StageStats;
               engine: EngineName;
               result: unknown;
             }
           | {
               type: "engine.sources";
+              stats?: StageStats;
               engine: EngineName;
               sources: EngineSource[];
             }
-          | { type: "engine.error"; engine: EngineName; error: string }
-          | { type: "run.done" }
+          | { type: "engine.error"; stats?: StageStats; engine: EngineName; error: string }
+          | { type: "run.done" | "run.paused"; version?: string; runId?: string | null }
           | { type: "run.error"; error: string };
 
         if (data.type === "engine.start") {
           setState((s) => ({
             ...s,
-            [data.engine]: { ...s[data.engine], status: "running" },
+            [data.engine]: { status: "running" },
           }));
         } else if (data.type === "engine.delta") {
           setState((s) => ({
@@ -137,6 +165,7 @@ function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
             },
           }));
         } else if (data.type === "engine.done") {
+          if (data.revision) setRevisions(prev => ({ ...prev, [data.engine]: data.revision }));
           setState((s) => ({
             ...s,
             [data.engine]: {
@@ -144,6 +173,7 @@ function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
               status: "done",
               partial: undefined,
               result: data.result as never,
+              stats: data.stats,
             },
           }));
         } else if (data.type === "engine.sources") {
@@ -152,15 +182,17 @@ function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
             [data.engine]: {
               ...s[data.engine],
               sources: data.sources,
+              stats: data.stats,
             },
           }));
         } else if (data.type === "engine.error") {
           setState((s) => ({
             ...s,
-            [data.engine]: { status: "error", error: data.error },
+            [data.engine]: { status: "error", error: data.error, stats: data.stats },
           }));
-        } else if (data.type === "run.done") {
-          setRunDone(true);
+        } else if (data.type === "run.done" || data.type === "run.paused") {
+          if (data.version) setCheckpoint({ version: data.version, runId: data.runId ?? null });
+          setRunDone(data.type === "run.done");
           es.close();
         } else if (data.type === "run.error") {
           setRunError(data.error);
@@ -172,13 +204,88 @@ function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
     };
 
     es.onerror = () => {
-      // Browsers auto-reconnect. If the stream is fully closed, we've already run.done'd above.
+      if (es.readyState === EventSource.CLOSED) {
+        setRunError("Connection closed. Retry to reconnect or sign in again.");
+      }
     };
 
     return () => {
       es.close();
     };
   }, [pursuit.id]);
+
+  const resume = !!checkpoint?.runId && !runDone;
+
+  async function analyze() {
+    if (active.current || !checkpoint || access?.role !== "owner") return;
+    if (!confirm(resume
+      ? "Resume from the next missing stage? New model requests may incur costs."
+      : "Start a new analysis without Armory retrieval? The previous run is retained. Model requests may incur costs.")) return;
+    const controller = new AbortController();
+    active.current = controller;
+    setBusy(true);
+    setRunError(null);
+    const { signal } = controller;
+    const apply = (saved: SavedStep) => {
+      signal.throwIfAborted();
+      const next = { ...INITIAL };
+      for (const engine of VALID_TABS) {
+        const result = saved.results[engine];
+        if (result) Object.assign(next, { [engine]: { status: "done", result, stats: saved.results.stats?.[engine] } });
+      }
+      setCheckpoint({ version: saved.version, runId: saved.runId });
+      setRevisions(saved.revisions);
+      setState(next);
+      setRunDone(saved.results.runDone);
+    };
+    const post = async (kind: "start" | "step", version: string): Promise<SavedStep> => {
+      const res = await fetch(`/api/analyze/${pursuit.id}/stream`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind, version }), signal: AbortSignal.any([signal, AbortSignal.timeout(265_000)]),
+      });
+      if (!res.ok) throw Error("Analysis stopped");
+      return res.json();
+    };
+    try {
+      let version = checkpoint.version;
+      let completed = resume ? VALID_TABS.filter(k => state[k].result) : [];
+      if (!resume) {
+        setMessage("Starting analysis…");
+        const fresh = await post("start", version);
+        apply(fresh);
+        version = fresh.version;
+      }
+      for (const stage of VALID_TABS) {
+        if (completed.includes(stage)) continue;
+        setMessage(`${completed.length}/5 saved · Running ${ENGINE_LABELS[stage]}…`);
+        const saved = await post("step", version);
+        if (!saved.results[stage] || saved.version === version) throw Error("No progress");
+        apply(saved);
+        completed = VALID_TABS.filter(k => saved.results[k]);
+        version = saved.version;
+      }
+      setMessage("All 5 stages saved.");
+    } catch {
+      if (signal.aborted) return;
+      // A response can be lost after commit. Re-read, never replay the POST.
+      try {
+        const res = await fetch(`/api/pursuit/${pursuit.id}/results`, { cache: "no-store", signal });
+        if (!res.ok) throw Error("Unavailable");
+        const saved: SavedStep = await res.json();
+        apply(saved);
+        setMessage(saved.results.runDone ? "All 5 stages saved." :
+          "Analysis paused. Saved stages are shown. Check usage before continuing. An interrupted request may still be billed.");
+      } catch {
+        if (!signal.aborted) {
+          setCheckpoint(undefined);
+          setRunError("Could not verify saved progress. Reload or sign in again.");
+        }
+      }
+    } finally {
+      active.current = null;
+      if (!signal.aborted) setBusy(false);
+    }
+  }
 
   const streamedResults = useMemo(
     () => ({
@@ -191,16 +298,27 @@ function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
     [state],
   );
 
+  // A saved run is replayed one section at a time. Only its terminal event
+  // distinguishes an empty pursuit from a partial or complete snapshot.
+  if (access && !checkpoint && !runDone && !runError) {
+    return <p role="status" className="mx-auto max-w-6xl px-6 py-12 text-sm">
+      Loading saved progress…
+    </p>;
+  }
+
   return (
-    <EditingProvider pursuitId={pursuit.id} streamedResults={streamedResults}>
+    <EditingProvider key={checkpoint?.runId ?? "initial"} revisions={access ? revisions : undefined} pursuitId={pursuit.id} streamedResults={streamedResults}>
       <WorkspaceBody
         pursuit={pursuit}
+        access={access}
         state={state}
         streamedResults={streamedResults}
-        activeTab={activeTab}
+        activeTab={section??activeTab}
         setActiveTab={setActiveTab}
         runDone={runDone}
         runError={runError}
+        locked={locked}
+        analysis={locked === undefined && access?.role === "owner" && checkpoint ? { busy, message, resume, start: analyze } : undefined}
         exporting={exporting}
         setExporting={setExporting}
       />
@@ -209,6 +327,8 @@ function WorkspaceInner({ pursuit }: { pursuit: PursuitRecord }) {
 }
 
 function WorkspaceBody({
+  locked,
+  access,
   pursuit,
   state,
   streamedResults,
@@ -216,9 +336,11 @@ function WorkspaceBody({
   setActiveTab,
   runDone,
   runError,
+  analysis,
   exporting,
   setExporting,
 }: {
+  access?: Access;
   pursuit: PursuitRecord;
   state: RunState;
   streamedResults: Record<EngineName, Record<string, unknown> | undefined>;
@@ -226,10 +348,12 @@ function WorkspaceBody({
   setActiveTab: (t: EngineName) => void;
   runDone: boolean;
   runError: string | null;
+  locked?: boolean;
+  analysis?: Analysis;
   exporting: null | "pptx" | "docx";
   setExporting: (v: null | "pptx" | "docx") => void;
 }) {
-  const { editMode, setEditMode, saveState, edits } = useEditing();
+  const { editMode, setEditMode, saveState, edits, applyRevision } = useEditing();
 
   // Merge streamed engine state with any user edits — edits win for engines
   // the user has touched; unedited engines pass through streamed data.
@@ -252,31 +376,45 @@ function WorkspaceBody({
     [edits, streamedResults],
   );
 
-  const canExport =
-    runDone && effectiveResults.understand && effectiveResults.create;
+  const [maskBuyer, setMaskBuyer] = useState(false);
+  const [aliases, setAliases] = useState("");
+  const canMask = pursuit.clientName?.trim() || aliases.split(",").some(s => s.trim());
+  const canEdit = !locked && !analysis?.busy && (!access || access.role === "owner" ||
+    (access.role === "contributor" && access.sections.includes(activeTab)));
+  const canExport = !locked && !analysis?.busy && (!maskBuyer || canMask) &&
+    (!access || (saveState !== "error" && saveState !== "saving")) &&
+    access?.role !== "reviewer" && runDone && effectiveResults.understand && effectiveResults.create;
 
   async function exportFile(kind: "pptx" | "docx") {
     if (!canExport) return;
     setExporting(kind);
     try {
+      const options = { pursuitId: pursuit.id, maskBuyer, aliases: maskBuyer ? aliases : "" };
+      let selection;
+      if (access) {
+        const check = await fetch(`/api/pursuit/${pursuit.id}/results`, { cache: "no-store" });
+        if (!check.ok) throw Error("Draft unavailable.");
+        const { version, results } = await check.json();
+        if (VALID_TABS.some(key => JSON.stringify(results[key]) !== JSON.stringify(effectiveResults[key]))) {
+          throw Error("The saved draft differs from this view. Wait for saves or refresh before exporting.");
+        }
+        selection = { ...options, version, mode: "internal" };
+      }
       const res = await fetch(`/api/export/${kind}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          pursuitId: pursuit.id,
-          opportunityName: pursuit.opportunityName,
-          results: effectiveResults,
-        }),
+        body: JSON.stringify(selection ?? { ...options, results: effectiveResults }),
       });
-      if (!res.ok) throw new Error(await res.text());
+      if (!res.ok) {
+        const message = await res.json().catch(() => null);
+        throw new Error(message?.error ?? "Export failed");
+      }
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download =
-        kind === "pptx"
-          ? `${(pursuit.opportunityName ?? "pursuit").replace(/\s+/g, "-")}-deck.pptx`
-          : `${(pursuit.opportunityName ?? "pursuit").replace(/\s+/g, "-")}-proposal.docx`;
+      const encoded = res.headers.get("Content-Disposition")?.match(/filename\*=UTF-8''([^;]+)/i);
+      a.download = encoded ? decodeURIComponent(encoded[1]) : "Proposal." + kind;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -326,6 +464,7 @@ function WorkspaceBody({
             {/* Edit / read toggle */}
             <button
               type="button"
+              disabled={!canEdit}
               onClick={() => setEditMode(!editMode)}
               className={cn(
                 "inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors",
@@ -381,19 +520,62 @@ function WorkspaceBody({
             </button>
           </div>
         </div>
+        <div className="space-y-2 text-sm text-aberdeen-blue">
+          <label className="flex items-center gap-2">
+            <input type="checkbox" checked={maskBuyer} disabled={!!exporting}
+              onChange={e => setMaskBuyer(e.target.checked)} />
+            Mask the current buyer in Word and PowerPoint
+          </label>
+          {maskBuyer && (
+            <label className="block text-xs">
+              {pursuit.clientName?.trim() ? "Also mask short names and brands" : "Enter the buyer name, short names and brands"} (comma-separated)
+              <input className="mt-1 block w-full rounded border p-2" value={aliases} maxLength={1000}
+                disabled={!!exporting} onChange={e => setAliases(e.target.value)} />
+              The title and filename become generic. Review both files for unlisted names and identifying details.
+            </label>
+          )}
+        </div>
+        {analysis && <div className="flex flex-wrap items-center gap-3 py-2">
+          <button type="button" className="rounded-md bg-aberdeen-blue px-3 py-2 text-white disabled:opacity-50"
+            disabled={analysis.busy || editMode || !!exporting || saveState === "saving" || saveState === "error"}
+            onClick={analysis.start}>
+            {analysis.busy ? "Analyzing…" : analysis.resume ? "Resume analysis" : "Start new analysis"}
+          </button>
+          <span role="status" aria-live="polite">{analysis.message ||
+            (analysis.resume ? "Saved stages loaded. Resume to generate only the missing stages." : "")}</span>
+        </div>}
+        {(!access || !runError) && <RunDetails
+          stages={state}
+          length={pursuit.rfp.fullText.length}
+          matches={state.match.result?.matches?.length}
+          gaps={state.match.result?.gaps?.length}
+        />}
         {runError && (
           <div className="flex items-center gap-2 rounded-md border border-jasper/40 bg-jasper/[0.04] px-3 py-2 text-sm text-jasper">
-            <AlertCircle className="h-4 w-4" />
-            {runError}
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span className="flex-1">{runError}</span>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="shrink-0 rounded-md border border-jasper/40 bg-white px-3 py-1 text-xs font-medium text-jasper transition-colors hover:bg-jasper/10"
+            >
+              Retry
+            </button>
           </div>
         )}
       </div>
 
       <Separator className="bg-border/60" />
 
+      {access && saveState === "error" && <p role="alert">
+        Save incomplete. Your local draft is still here. Finish editing and refresh revision history to check for conflicts.
+      </p>}
+      {access && <RevisionHistory key={activeTab} id={pursuit.id} engine={activeTab}
+        canEdit={canEdit && !editMode && saveState !== "saving"}
+        onApply={(revision, content) => applyRevision(activeTab, revision, content)} />}
       <Tabs
         value={activeTab}
-        onValueChange={(v) => setActiveTab(v as EngineName)}
+        onValueChange={(v) => { if (access) setEditMode(false); setActiveTab(v as EngineName); }}
       >
         <TabsList className="flex h-auto w-full items-stretch justify-start gap-0 rounded-none border-b border-border/60 bg-transparent p-0">
           {(

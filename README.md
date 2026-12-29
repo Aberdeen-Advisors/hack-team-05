@@ -116,7 +116,7 @@ The Culture Charter, the referral-based workforce, the Inc 5000 recognition, the
   <img src="docs/images/launcher.png" alt="Pursuit Accelerator launcher" width="900" />
 </p>
 
-Give the pursuit a short name (something recognizable to your team), optionally give the client's real name (it will be anonymized in every output), and drop the RFP file. PDF, DOCX, or TXT — up to 40 MB. Click **Analyze Opportunity**.
+Give the pursuit a short name (something recognizable to your team), optionally give the client's real name (named by default in Word and PowerPoint), and drop the RFP file. PDF, DOCX, or TXT — up to 40 MB. Click **Analyze Opportunity**.
 
 ### 2. Watch the workspace fill
 
@@ -186,7 +186,7 @@ Two buttons in the workspace header. Both files land as `.pptx` and `.docx` in y
 
 #### Executive deck (.pptx)
 
-Built in Aberdeen brand colors (Aberdeen Blue + Verdigris teal) and Poppins. Cover slide shows the opportunity name and the anonymized client descriptor — never a real name.
+Built in Aberdeen brand colors (Aberdeen Blue + Verdigris teal) and Poppins. The cover identifies the current buyer by default. Select **Mask the current buyer** in the workspace for both files. Enter short names, alternate spellings and brands separated by commas, including the name if it was omitted at launch. This replaces the title and filenames and masks supplied names in the export copy. Check for indirect identifiers before sharing. Reloading restores the named default.
 
 <p align="center">
   <img src="docs/images/export-deck-cover.png" alt="Executive deck cover slide" width="960" />
@@ -216,7 +216,7 @@ Both deliverables are drop-in review-ready for a partner or practice lead. They 
 ## What it does *not* do
 
 - **It does not fabricate.** If the Armory doesn't have evidence for a claim about Aberdeen, the concierge writes "Not evidenced in Armory" — not a generic-sounding boast.
-- **It does not expose real client names.** All Armory content is anonymized at output. The internal Armory index still knows the real names — the pursuit team can trace back — but nothing displayed or exported names a real prior client.
+- **Protect prior clients.** Use descriptors for past engagements and review the draft for residual identifiers. The current buyer setting never authorizes a prior-client reference.
 - **It does not replace the pursuit team.** It replaces the first 60% of the work — reading, extracting, retrieving, structuring, drafting. Partners still shape the win narrative, edit the prose, and make the calls.
 
 ---
@@ -243,7 +243,7 @@ An admin syncs the folder once (`npm run armory:sync`); the concierge indexes th
 | --- | --- |
 | **No invention** | If the Armory doesn't support a claim, the concierge says "Not evidenced" instead of guessing. |
 | **Real citations** | Every claim about Aberdeen is backed by a source document. |
-| **Anonymized clients** | Real client names become descriptors in every displayed and exported output. |
+| **Prior clients** | Refer to prior clients by descriptor. The current buyer may be named. |
 | **Human element first** | Culture and people always open the narrative — technology supports it. |
 
 ---
@@ -380,3 +380,7 @@ This repo is Aberdeen Hackathon 2026 team **hack-team-05**'s submission.
 | [`docs/`](docs/) | Build notes and output specs — Response Action definitions, proposal layout conventions, and the README screenshots. |
 | [`deliverables/pursuit-concierge-aberdeen-hackathon-team-05.pptx`](deliverables/pursuit-concierge-aberdeen-hackathon-team-05.pptx) | Submission presentation deck. |
 | `.claude/skills/aberdeen-branding/` | Reusable Aberdeen-branded exporter skills for Claude. |
+
+### Checking run spend
+
+Run details estimates saved stages only. A resumed run can also include canceled requests. For the same pursuit and time window, enter the Gateway session total including billed cancellations and embeddings. The manual comparison is temporary and does not enforce a budget. Never add canceled costs again to that total.
