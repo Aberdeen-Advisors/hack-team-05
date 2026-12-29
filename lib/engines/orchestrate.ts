@@ -1,3 +1,4 @@
+import {reconcileRisks} from "./consequences";
 import { NoObjectGeneratedError, type LanguageModelUsage } from "ai";
 import { stageStats, type StageStats } from "./metrics";
 import { pursuitModel } from "./model";
@@ -54,7 +55,7 @@ type PriorResults = Partial<{
     create: ProposalDraft;
   }>;
 
-function stageRunner(onEvent: (event: EngineEvent) => void | Promise<void>, resume: PriorResults) {
+function stageRunner(onEvent: (event: EngineEvent) => void | Promise<void>, resume: PriorResults, workerModel?: string) {
   return async <T>(
     engine: EngineName,
     launch: () => Promise<{
@@ -72,7 +73,7 @@ function stageRunner(onEvent: (event: EngineEvent) => void | Promise<void>, resu
 
     const started = Date.now();
     const attempts: (LanguageModelUsage | undefined)[] = [];
-    const model = pursuitModel();
+    const model = workerModel ?? pursuitModel();
     for (let pass = 0; ; pass++) {
       let result: T;
       let sources: EngineSource[];
@@ -89,6 +90,10 @@ function stageRunner(onEvent: (event: EngineEvent) => void | Promise<void>, resu
           await onEvent({ type: "engine.delta", engine, partial });
         }
         result = scrubCitationTokens(await completed) as T;
+        if (engine === "understand") {
+          const brief=result as OpportunityBrief;
+          if(brief.risksAndConstraints)brief.risksAndConstraints=reconcileRisks(brief);
+        }
         if (engine === "match") {
           const map = result as EvidenceMap;
           map.matches = [...map.matches].sort((a, b) => a.rank - b.rank).slice(0, 4);
@@ -97,8 +102,8 @@ function stageRunner(onEvent: (event: EngineEvent) => void | Promise<void>, resu
       } catch (err) {
         const failure = diagnose("generation", err);
         const invalid = failure.code === "unavailable" && NoObjectGeneratedError.isInstance(err);
-        attempts.push(invalid ? err.usage ?? await usage : undefined);
-        if (invalid && pass === 0 && err.finishReason !== "content-filter") {
+        attempts.push(invalid ? err.usage ?? await usage : workerModel ? await usage : undefined);
+        if (!workerModel && invalid && pass === 0 && err.finishReason !== "content-filter") {
           await onEvent({ type: "engine.start", engine });
           continue;
         }
@@ -109,6 +114,7 @@ function stageRunner(onEvent: (event: EngineEvent) => void | Promise<void>, resu
           engine, operation: failure.operation, code: invalid ? "format" : failure.code,
         });
         await onEvent({ type: "engine.error", engine, error: message, stats: stageStats(model, started, attempts) });
+        if (workerModel) throw new AttemptFailure(failure.code, stageStats(model, started, attempts));
         throw new Error(message);
       }
       await onEvent({ type: "engine.done", engine, result });
@@ -118,15 +124,19 @@ function stageRunner(onEvent: (event: EngineEvent) => void | Promise<void>, resu
   };
 }
 
+export class AttemptFailure extends Error {
+  constructor(readonly code: string, readonly stats: StageStats) { super(code); }
+}
+
 // The database supplies the checkpoint. Do not accept model inputs from the browser.
-export async function generateStage(pursuit: PursuitRecord, engine: EngineName, prior: PriorResults, signal: AbortSignal) {
+export async function generateStage(pursuit: PursuitRecord, engine: EngineName, prior: PriorResults, signal: AbortSignal, workerModel?: string, reviewed?: import("../intake/review").ReviewedInput) {
   const context = { rfp: pursuit.rfp, opportunityName: pursuit.opportunityName,
-    clientName: pursuit.clientName, pursuitId: pursuit.id, signal };
+    clientName: pursuit.clientName, pursuitId: pursuit.id, signal, workerModel, reviewed };
   const { understand, strategize, match, design } = prior;
   let stats: StageStats | undefined;
   const run = stageRunner(event => {
     if (event.type === "engine.sources") stats = event.stats;
-  }, {});
+  }, {}, workerModel);
   const launch = {
     understand: () => runUnderstand(context),
     strategize: () => runStrategize({ ...context, understand }),

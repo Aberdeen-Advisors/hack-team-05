@@ -229,3 +229,48 @@ test("owner sees durable progress, survives a lost response and resumes only mis
   await page.getByText(/5\/5 stages complete/).waitFor();
   assert.equal(await page.evaluate(() => window.calls.length),6);
 });
+
+test("offline job panel resumes by GET, pauses for approval and supports cancel",async t=>{
+  const bundle = await build({
+    stdin:{loader:"tsx",resolveDir:process.cwd(),contents:`
+      import {createRoot} from "react-dom/client";
+      import {LocalJobs} from "./components/local-jobs";
+      const root=createRoot(document.querySelector("main"));
+      window.mount=n=>root.render(<LocalJobs key={n} id="fixture">
+        {(version,locked)=><output>{version} {locked?"locked":"ready"}</output>}
+      </LocalJobs>);
+      window.mount(1);
+    `},bundle:true,write:false,jsx:"automatic",platform:"browser",
+  });
+  const browser=await chromium.launch({channel:"msedge",headless:true});
+  t.after(()=>browser.close());
+  const page=await browser.newPage({offline:true});
+  page.setDefaultTimeout(5000);
+  await page.setContent("<main></main>");
+  await page.evaluate(()=>{
+    window.confirm=()=>true;
+    Object.defineProperty(crypto,"randomUUID",{value:()=>"test-id"});
+    window.calls=[];
+    let state="idle";
+    window.fetch=async (_,opts)=>{
+      if(opts.method==="POST"){
+        const {kind}=JSON.parse(opts.body);
+        window.calls.push(kind);
+        state=kind==="start"?"queued":kind==="approve"?"completed":"canceled";
+      } else if(state==="queued" && window.calls.length===1) state="review";
+      return Response.json({state,version:state,run:"test",unknown:0,attempts:[],
+        saved:state==="review"?3:state==="completed"?5:0});
+    };
+  });
+  await page.addScriptTag({content:bundle.outputFiles[0].text});
+  const click=name=>page.getByRole("button",{name}).click();
+  await click("Start local rehearsal");
+  await page.getByText("review locked").waitFor();
+  await page.evaluate(()=>window.mount(2));
+  await click("Approve strategy and continue");
+  await page.getByText("completed ready").waitFor();
+  await click("Start local rehearsal");
+  await click("Cancel run");
+  await page.getByText("canceled ready").waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.calls),["start","approve","start","cancel"]);
+});

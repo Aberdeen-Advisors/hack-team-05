@@ -1,3 +1,7 @@
+import {reserved,wavePilot,exerciseText,exerciseId} from "./wave2";
+import {isDeepStrictEqual} from "node:util";
+import {recordDecision,type Submission} from "../qualification/schema";
+import {assess,missing} from "../qualification/model";
 import { createHash, randomUUID } from "node:crypto";
 import { opportunityBriefSchema, winStrategySchema, evidenceMapSchema,
   solutionBlueprintSchema, proposalDraftSchema } from "../engines/schemas";
@@ -61,6 +65,14 @@ class PostgresPursuitStore {
     if (ids.length !== 2 || !ids.every(validId)) throw Error("Invalid pilot identity");
   }
 
+  previewExercise(id:string){
+    return this.scope.schema==="pursuit_preview" && wavePilot(id,this.subject);
+  }
+
+  private guardExercise(id:string){
+    if(reserved(id) && !this.previewExercise(id))throw Error("Exercise unavailable");
+  }
+
   private async transaction<T>(operation: (db: ScopedClient) => Promise<T>): Promise<T> {
     if (this.until <= Date.now()) throw Error("Pilot session expired");
     const connection = await this.pool.connect();
@@ -79,6 +91,8 @@ class PostgresPursuitStore {
                and (rolsuper or rolbypassrls or rolcreaterole or rolcreatedb)))) as restricted`,
         [this.subject, this.scope.login]);
       if (!guard.rows[0]?.restricted) throw Error("A restricted pursuit database role is required");
+      if(this.previewExercise(exerciseId))
+        await db.query("select set_config('pursuit.exercise','active',true)");
       const result = await operation(db);
       if (this.until <= Date.now()) throw Error("Pilot session expired");
       await db.query("commit");
@@ -93,6 +107,7 @@ class PostgresPursuitStore {
 
   private async authorize(db: ScopedClient, id: string, action: AccessRequest["action"], sectionId?: string) {
     if (this.until <= Date.now()) throw Error("Pilot session expired");
+    this.guardExercise(id);
     const pilot = { owner: this.subject, until: this.until, admin: false };
     const allowed = await canAccessPursuit(pilot, { pursuitId: id, action, sectionId }, async () => {
       const { rows } = await db.query(
@@ -117,6 +132,7 @@ class PostgresPursuitStore {
   }
 
   async confirm(id: string, input: unknown) {
+    if(reserved(id))throw Error("Synthetic rehearsal only");
     const cmd = checkpoint.parse(input);
     return this.access(id, cmd.checkpoint === 1 ? "confirmStrategy" : "confirmReview", async db => {
       await db.query("select pursuit.confirm_checkpoint($1,$2,$3,$4,$5,$6)",
@@ -133,6 +149,8 @@ class PostgresPursuitStore {
 
   async manage(id: string, input: z.infer<typeof teamCommand>) {
     const cmd = teamCommand.parse(input);
+    if(reserved(id) && cmd.kind!=="remove" && (!wavePilot(id,cmd.target) || cmd.kind==="transfer"))
+      throw Error("Fixed exercise cohort");
     const task = "section" in cmd ? cmd.section : null;
     return this.access(id, task ? "assign" : "invite", async db => {
       await db.query("select pursuit.manage($1,$2,$3,$4,$5)",
@@ -149,6 +167,7 @@ class PostgresPursuitStore {
   }
 
   async evidence(id: string, search: string) {
+    if(reserved(id))throw Error("Synthetic rehearsal only");
     const query = z.string().trim().min(1).max(200).parse(search);
     return this.access(id, "verifyEvidence", async db => (await db.query(
       `select source_id,version from pursuit.source_access where pursuit_id=$1
@@ -157,6 +176,7 @@ class PostgresPursuitStore {
   }
 
   async selectEvidence(id: string, proposal: unknown) {
+    if(reserved(id))throw Error("Synthetic rehearsal only");
     const key = z.string().trim().min(1).max(500);
     const item = z.strictObject({ selection: z.uuid(), claim: z.uuid(), source: key, version: key,
       passage: key, baseRevision: z.number().int().nonnegative() }).parse(proposal);
@@ -227,15 +247,78 @@ class PostgresPursuitStore {
   }
 
   async beginRun(id: string, action: "execute" | "reset", expectedVersion?: string) {
+    if(reserved(id))throw Error("Synthetic rehearsal only");
     return this.access(id, action, async db => {
       if (expectedVersion && (await this.latest(db, id)).version !== expectedVersion) throw Error("Stale run");
-      const runId = randomUUID();
-      const { rows } = await db.query(
-        `insert into pursuit.runs(pursuit_id,id,input_version,started_at)
-         select pursuit_id,$2,version,clock_timestamp() from pursuit.inputs
-         where pursuit_id=$1 order by version desc limit 1 returning input_version`, [id, runId]);
-      return { runId, inputVersion: Number(rows[0].input_version) };
+      return this.createRun(db, id);
     });
+  }
+
+  private async createRun(db: ScopedClient, id: string) {
+    const runId = randomUUID();
+    const { rows } = await db.query(
+      `insert into pursuit.runs(pursuit_id,id,input_version,started_at)
+       select pursuit_id,$2,version,clock_timestamp() from pursuit.inputs
+       where pursuit_id=$1 order by version desc limit 1 returning input_version`, [id, runId]);
+    return { runId, inputVersion: Number(rows[0].input_version) };
+  }
+
+  // Queue operations run under the same owner check and pursuit lock as edits.
+  // Never call a model inside this callback.
+  async qualification(id:string,submission?:Submission) {
+    if(this.scope.schema!=="pursuit" && !this.previewExercise(id)) throw Error("Exercise unavailable");
+    const cmd=submission===undefined?undefined:recordDecision.parse(submission);
+    return this.access(id,cmd?"qualify":"view",async db=>{
+      const ctx=(await db.query(
+        `select q.input,q.intake,m.role from pursuit.qualification_versions q
+         join pursuit.members m on m.pursuit_id=q.id and m.subject=pursuit.actor() and m.active where q.id=$1`,[id])).rows[0];
+      if(!ctx) throw Error("Unavailable");
+      const input=Number(ctx.input),intake=Number(ctx.intake);
+      const latest=(await db.query(
+        "select coalesce(max(revision),0) as n from pursuit.qualification_decisions where pursuit_id=$1",[id])).rows[0].n;
+      if(cmd){
+        const previous=(await db.query(
+          "select * from pursuit.qualification_decisions where pursuit_id=$1 and command=$2",[id,cmd.command])).rows[0];
+        if(previous){
+          if(previous.revision!==cmd.base+1 || previous.input_version!==cmd.input ||
+            previous.intake_version!==cmd.intake || previous.outcome!==cmd.outcome ||
+            !isDeepStrictEqual(previous.assessment,cmd.assessment)) return {conflict:true} as const;
+        }else{
+          if(latest!==cmd.base || input!==cmd.input || intake!==cmd.intake) return {conflict:true} as const;
+          const problem=missing(cmd.assessment,cmd.outcome);
+          if(problem) return {problem} as const;
+          if(cmd.assessment.ratings.some(r=>r.status!=="Open" && !r.note))
+            return {problem:"Explain each confirmed or failed check."} as const;
+          const evaluation=assess(cmd.assessment);
+          await db.query(`insert into pursuit.qualification_decisions
+            (pursuit_id,revision,command,input_version,intake_version,outcome,assessment,evaluation)
+            values($1,$2,$3,$4,$5,$6,$7,$8)`,[id,latest+1,cmd.command,input,intake,cmd.outcome,cmd.assessment,evaluation]);
+          if(cmd.outcome!=="Bid") await db.query(
+            `update pursuit.jobs set state='canceled',expires=null where pursuit_id=$1
+             and state in ('queued','leased','running','review') and ($2::text='No-bid' or stage>=3)`,[id,cmd.outcome]);
+        }
+      }
+      const history=(await db.query(
+        `select revision,actor,recorded,input_version as input,intake_version as intake,outcome,assessment,evaluation
+         from pursuit.qualification_decisions where pursuit_id=$1 order by revision desc`,[id])).rows;
+      const head=history[0];
+      const stale=!!head && (head.input!==input || head.intake!==intake);
+      return {input,intake,role:String(ctx.role),history,stale};
+    });
+  }
+
+  async jobTransaction<T>(id: string, operation: (tx: {
+    db: ScopedClient;
+    current: () => ReturnType<PostgresPursuitStore["latest"]>;
+    begin: () => Promise<{runId: string; inputVersion: number}>;
+    input: () => Promise<PursuitRecord | null>;
+    save: (command: StageCommit) => Promise<void>;
+  }) => Promise<T>) {
+    if(this.scope.schema!=="pursuit" && !this.previewExercise(id)) throw Error("Exercise unavailable");
+    return this.access(id, "execute", db => operation({
+      db, current: () => this.latest(db, id), begin: () => this.createRun(db, id),
+      input: () => this.readPursuit(db, id), save: command => this.insertStage(db, id, command),
+    }));
   }
 
   async checkRun(id: string, runId: string) {
@@ -253,6 +336,7 @@ class PostgresPursuitStore {
   }
 
   async draft(id: string, version: string, mode: "internal" | "client", rendered?: "docx" | "pptx") {
+    if(reserved(id) && mode==="client")throw Error("Internal exercise only");
     return this.access(id, mode === "internal" ? "internalDraft" : "clientDraft", async db => {
       const current = await this.latest(db, id);
       if (current.version !== version || !current.results.runDone) throw Error("Denied");
@@ -285,6 +369,8 @@ class PostgresPursuitStore {
   }
 
   async savePursuit(record: PursuitRecord): Promise<void> {
+    this.guardExercise(record.id);
+    if(reserved(record.id) && record.rfp.fullText!==exerciseText)throw Error("Fixed exercise only");
     await this.transaction(async db => {
       const values = [record.id, this.subject, record.createdAt, record.opportunityName ?? null,
         record.clientName ?? null];
@@ -294,6 +380,12 @@ class PostgresPursuitStore {
       if (insert.rowCount) {
         await db.query("insert into pursuit.inputs(pursuit_id,version,rfp) values ($1,1,$2)",
           [record.id, JSON.stringify(record.rfp)]);
+        if(this.previewExercise(record.id)){
+          const file={name:"Alder.txt",edition:"1",kind:"RFP",priority:1,restrictions:"Synthetic only",
+            digest:createHash("sha256").update(exerciseText).digest("hex"),unit:"line",parts:[exerciseText]};
+          await db.query("insert into pursuit.intake_changes(pursuit_id,version,payload) values($1,1,$2)",
+            [record.id,{type:"files",files:[file]}]);
+        }
         return;
       }
       const replay = await db.query(
@@ -306,6 +398,7 @@ class PostgresPursuitStore {
   }
 
   async saveStage(id: string, command: StageCommit): Promise<void> {
+    if(reserved(id))throw Error("Synthetic rehearsal only");
     const { runId, inputVersion } = command;
     await this.transaction(async db => {
       await db.query(
@@ -346,6 +439,7 @@ class PostgresPursuitStore {
   // ordinary pursuit lock, acquired here only for the final recheck and write.
   async advance(id: string, version: string, generate: (pursuit: PursuitRecord, engine: Stage,
     prior: CachedResults) => Promise<{ result: object; stats?: StageStats }>) {
+    if(reserved(id))throw Error("Synthetic rehearsal only");
     return this.transaction(async db => {
       await this.authorize(db, id, "execute");
       const lock = await db.query(
@@ -372,6 +466,7 @@ class PostgresPursuitStore {
 
   // Read a single run in a single statement so results and costs cannot drift apart.
   async loadCachedResults(id: string, runId: string): Promise<CachedResults | null> {
+    this.guardExercise(id);
     return this.transaction(async db => {
       const { rows } = await db.query(
         `select distinct on (a.engine) a.engine,a.result,a.sources,u.stats
@@ -393,6 +488,7 @@ class PostgresPursuitStore {
   }
 
   async loadPursuit(id: string): Promise<PursuitRecord | null> {
+    this.guardExercise(id);
     return this.transaction(db => this.readPursuit(db, id));
   }
 

@@ -85,7 +85,7 @@ export async function buildDeck(args: {
         .filter(row => row.mandatory && row.responseAction === "Acknowledge / Confirm")
         .map(row => row.requirement);
       requirementSlides(pptx, "Additional client requirements",
-        [...new Set([...risks, ...mandatory])].filter(line => !risks.slice(0, 4).includes(line)));
+        [...new Set([...risks, ...mandatory])].filter(line => !openingRisks(brief).includes(line)));
     });
   }
 
@@ -403,6 +403,19 @@ function requirementSlides(pptx: PptxGenJS, title: string, lines: string[]) {
   }
 }
 
+// Budget the opening slide’s risk column before laying out the banner. Overflow
+// stays in the additional requirements slides, never clipped mid-sentence.
+function openingRisks(u:OpportunityBrief){
+  const visible:string[]=[];
+  let length=0;
+  for(const risk of (u.risksAndConstraints??[]).slice(0,4)){
+    if(length+risk.length>660 && visible.length)break;
+    visible.push(risk);
+    length+=risk.length;
+  }
+  return visible;
+}
+
 function understandingSlide(pptx: PptxGenJS, u: OpportunityBrief) {
   const s = pptx.addSlide({ masterName: "ABERDEEN" });
   contentTitle(
@@ -416,7 +429,7 @@ function understandingSlide(pptx: PptxGenJS, u: OpportunityBrief) {
 
   const objs = (u.objectives ?? []).slice(0, 4);
   const pains = (u.painPoints ?? []).slice(0, 4);
-  const risks = (u.risksAndConstraints ?? []).slice(0, 4);
+  const risks = openingRisks(u);
 
   const y0 = 2.3;
   const colW = 4.05;
@@ -438,16 +451,18 @@ function understandingSlide(pptx: PptxGenJS, u: OpportunityBrief) {
         color: ONYX,
       },
     }));
+    const density=items.join(" ").length;
     s.addText(bulletItems, {
       x,
       y: y0 + 0.6,
       w: colW,
       h: 3.42,
+      margin: [0.04,0.06,0.04,0.06],
       fontFace: FONT,
-      fontSize: 12,
+      fontSize: density>540 ? 10.5 : density>460 ? 11.5 : 12,
       fit: "shrink",
       color: ONYX,
-      paraSpaceAfter: 5,
+      paraSpaceAfter: density>460 ? 3 : 5,
       valign: "top",
     });
   });

@@ -1,4 +1,6 @@
+import {reserved} from "@/lib/pursuit/wave2";
 import { guarded, relational, replay } from "@/lib/pursuit/runtime";
+import { localJobsEnabled } from "@/lib/pursuit/local-queue";
 import { execute } from "@/lib/pursuit/execute";
 import { currentPilot } from "@/lib/auth/server";
 import { NextResponse } from "next/server";
@@ -285,7 +287,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   if (!pilot) return Response.json({ error: "Sign in required" }, { status: 401 });
   const { id } = await params;
   return guarded(pilot, async store => {
-    if (req.headers.get("content-type") !== "application/json") throw Error("Denied");
+    if (reserved(id) || localJobsEnabled() || req.headers.get("content-type") !== "application/json") throw Error("Denied");
     return Response.json(await execute(store, id, await req.json(), req.signal));
   });
 }

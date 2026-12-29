@@ -10,7 +10,7 @@ export type AccessGrant = {
 };
 
 // Role permissions never confer final sign-off or exception authority.
-type Action = "execute" | "reset" | "view" | "editSection" | "proposeEvidence" | "verifyEvidence" |
+type Action = "qualify" | "execute" | "reset" | "view" | "editSection" | "proposeEvidence" | "verifyEvidence" |
   "comment" | "invite" | "assign" | "confirmStrategy" | "confirmReview" | "readAudit" | "internalDraft" | "clientDraft";
 
 export type AccessRequest = { pursuitId: string; action: Action; sectionId?: string };
@@ -20,7 +20,7 @@ const contribute: readonly Action[] = [...review, "editSection", "proposeEvidenc
 const permissions: Record<AccessGrant["role"], readonly Action[]> = {
   reviewer: review,
   contributor: contribute,
-  owner: [...contribute, "execute", "reset", "invite", "assign", "confirmStrategy", "confirmReview", "readAudit", "clientDraft"],
+  owner: [...contribute, "qualify", "execute", "reset", "invite", "assign", "confirmStrategy", "confirmReview", "readAudit", "clientDraft"],
 };
 
 // Both the validated session and the live grant reader are server inputs.

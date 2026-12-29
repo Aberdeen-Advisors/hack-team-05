@@ -33,6 +33,7 @@ import {
   type ProposalDraft,
 } from "./schemas";
 
+import { stageInput,type ReviewedInput } from "../intake/review";
 import { CONTEXT_LIMIT } from "./metrics";
 import { pursuitModel } from "./model";
 
@@ -44,7 +45,9 @@ export type EngineName =
   | "create";
 
 export type EngineContext = {
+  reviewed?: ReviewedInput;
   signal?: AbortSignal;
+  workerModel?: string;
   rfp: ParsedRfp;
   opportunityName?: string;
   clientName?: string;
@@ -119,11 +122,12 @@ function runEngine<T>(args: {
    * usage actually approaches it.
    */
   signal?: AbortSignal;
+  workerModel?: string;
   maxOutputTokens?: number;
 }) {
   return streamObject({
     abortSignal: args.signal,
-    model: gateway.languageModel(pursuitModel()),
+    model: gateway.languageModel(args.workerModel ?? pursuitModel()),
     schema: args.schema,
     system: args.system,
     messages: [
@@ -149,7 +153,7 @@ function runEngine<T>(args: {
     // structured output on the first pass with very large input context
     // (Design + Create engines feed multiple prior JSON payloads); a single
     // clean retry usually recovers.
-    maxRetries: 3,
+    maxRetries: args.workerModel ? 0 : 3, // Worker retries must be recorded separately.
   });
 }
 
@@ -257,6 +261,9 @@ function sourcesFromHits(hits: RetrieveHit[]): EngineSource[] {
   return [...seen.values()];
 }
 
+function reviewedBlock(ctx:EngineContext & {reviewed:ReviewedInput},stage:EngineName){
+  return JSON.stringify({opportunity:ctx.opportunityName,buyer:ctx.clientName})+"\n"+stageInput(ctx.reviewed,stage);
+}
 function rfpBlock(rfp: ParsedRfp, opportunityName?: string, clientName?: string) {
   return [
     `OPPORTUNITY: ${opportunityName ?? "(unnamed)"}`,
@@ -280,7 +287,7 @@ export async function runUnderstand(ctx: EngineContext) {
   ]
     .filter(Boolean)
     .join("\n");
-  const hits = await cachedRetrieve(ctx.pursuitId, "understand", query, {
+  const hits = ctx.workerModel ? [] : await cachedRetrieve(ctx.pursuitId, "understand", query, {
     k: 4,
     docType: ["boilerplate", "services"] satisfies DocType[],
   });
@@ -288,6 +295,7 @@ export async function runUnderstand(ctx: EngineContext) {
 
   const prompt = [
     METHOD_UNDERSTAND,
+    "Keep scored penalties separate from explicit rejection conditions. In risksAndConstraints use the consequence stated for that exact requirement. Never infer disqualification from a score reduction or a mandatory label.",
     "",
     armoryBlock(contextText),
     "",
@@ -296,10 +304,10 @@ export async function runUnderstand(ctx: EngineContext) {
 
   return {
     stream: runEngine({
-      signal: ctx.signal,
+      signal: ctx.signal, workerModel: ctx.workerModel,
       schema: opportunityBriefSchema,
       system: ABERDEEN_SYSTEM_PROMPT,
-      cachedPrefix: rfpBlock(ctx.rfp, ctx.opportunityName, ctx.clientName),
+      cachedPrefix: ctx.reviewed ? reviewedBlock({...ctx,reviewed:ctx.reviewed},"understand") : rfpBlock(ctx.rfp, ctx.opportunityName, ctx.clientName),
       prompt,
     }),
     sources: sourcesFromHits(hits),
@@ -320,7 +328,7 @@ export async function runStrategize(
   ]
     .filter(Boolean)
     .join("\n");
-  const hits = await cachedRetrieve(ctx.pursuitId, "strategize", query, {
+  const hits = ctx.workerModel ? [] : await cachedRetrieve(ctx.pursuitId, "strategize", query, {
     k: 8,
     docType: ["culture", "services", "credentials", "case-study"] satisfies DocType[],
   });
@@ -343,10 +351,10 @@ export async function runStrategize(
 
   return {
     stream: runEngine({
-      signal: ctx.signal,
+      signal: ctx.signal, workerModel: ctx.workerModel,
       schema: winStrategySchema,
       system: ABERDEEN_SYSTEM_PROMPT,
-      cachedPrefix: rfpBlock(ctx.rfp, ctx.opportunityName, ctx.clientName),
+      cachedPrefix: ctx.reviewed ? reviewedBlock({...ctx,reviewed:ctx.reviewed},"strategize") : rfpBlock(ctx.rfp, ctx.opportunityName, ctx.clientName),
       prompt,
     }),
     sources: sourcesFromHits(hits),
@@ -367,7 +375,7 @@ export async function runMatch(
   ]
     .filter(Boolean)
     .join("\n");
-  const hits = await cachedRetrieve(ctx.pursuitId, "match", query, {
+  const hits = ctx.workerModel ? [] : await cachedRetrieve(ctx.pursuitId, "match", query, {
     k: 10,
     docType: ["case-study", "proposal", "credentials"] satisfies DocType[],
   });
@@ -390,10 +398,10 @@ export async function runMatch(
 
   return {
     stream: runEngine({
-      signal: ctx.signal,
+      signal: ctx.signal, workerModel: ctx.workerModel,
       schema: evidenceMapSchema,
       system: ABERDEEN_SYSTEM_PROMPT,
-      cachedPrefix: rfpBlock(ctx.rfp, ctx.opportunityName, ctx.clientName),
+      cachedPrefix: ctx.reviewed ? reviewedBlock({...ctx,reviewed:ctx.reviewed},"match") : rfpBlock(ctx.rfp, ctx.opportunityName, ctx.clientName),
       prompt,
     }),
     sources: sourcesFromHits(hits),
@@ -417,7 +425,7 @@ export async function runDesign(
   ]
     .filter(Boolean)
     .join("\n");
-  const hits = await cachedRetrieve(ctx.pursuitId, "design", query, {
+  const hits = ctx.workerModel ? [] : await cachedRetrieve(ctx.pursuitId, "design", query, {
     k: 6,
     docType: ["services", "proposal", "credentials"] satisfies DocType[],
   });
@@ -451,10 +459,10 @@ export async function runDesign(
 
   return {
     stream: runEngine({
-      signal: ctx.signal,
+      signal: ctx.signal, workerModel: ctx.workerModel,
       schema: solutionBlueprintSchema,
       system: ABERDEEN_SYSTEM_PROMPT,
-      cachedPrefix: rfpBlock(ctx.rfp, ctx.opportunityName, ctx.clientName),
+      cachedPrefix: ctx.reviewed ? reviewedBlock({...ctx,reviewed:ctx.reviewed},"design") : rfpBlock(ctx.rfp, ctx.opportunityName, ctx.clientName),
       prompt,
     }),
     sources: sourcesFromHits(hits),
@@ -479,7 +487,7 @@ export async function runCreate(
   ]
     .filter(Boolean)
     .join("\n");
-  const hits = await cachedRetrieve(ctx.pursuitId, "create", query, {
+  const hits = ctx.workerModel ? [] : await cachedRetrieve(ctx.pursuitId, "create", query, {
     k: 6,
     docType: ["culture", "credentials", "proposal"] satisfies DocType[],
   });
@@ -516,10 +524,10 @@ export async function runCreate(
 
   return {
     stream: runEngine({
-      signal: ctx.signal,
+      signal: ctx.signal, workerModel: ctx.workerModel,
       schema: proposalDraftSchema,
       system: ABERDEEN_SYSTEM_PROMPT,
-      cachedPrefix: rfpBlock(ctx.rfp, ctx.opportunityName, ctx.clientName),
+      cachedPrefix: ctx.reviewed ? reviewedBlock({...ctx,reviewed:ctx.reviewed},"create") : rfpBlock(ctx.rfp, ctx.opportunityName, ctx.clientName),
       prompt,
       // 3 short draft sections + whyAberdeen fits comfortably in the default
       // 16k cap; earlier this needed to be 16k explicitly for outline + deck

@@ -1,3 +1,5 @@
+import { stageStats } from "../../lib/engines/metrics";
+import { once } from "node:events";
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -934,4 +936,645 @@ test("a reset or loss of owner access during generation discards the late result
     await admin.query("update pursuit.pilots set active=true where subject=$1", [alice]);
   }
   assert.equal((await admin.query("select * from pursuit.stage_attempts where pursuit_id=$1", [id])).rowCount, 0);
+});
+
+async function qualifyFixture(store:ReturnType<typeof storeFor>,id:string,conditional=false){
+  const {blank}=await import("../../lib/qualification/schema");
+  const a=blank(["Delivery"]);
+  a.industry="Retail";a.scopes[0].role="Aberdeen";
+  for(const r of a.ratings){r.status="Confirmed";r.note="Fixture checked";}
+  Object.assign(a,{reason:conditional?"Pending confirmation":"Confirmed for rehearsal",win:"Experience",risk:"Schedule",
+    condition:"Confirm capacity",owner:"Delivery lead",due:"2026-01-01"});
+  const q=await store.qualification(id);
+  if(!("history" in q) || !q.history) throw Error("Missing history");
+  const result=await store.qualification(id,{command:randomUUID(),base:q.history.length,input:q.input!,intake:q.intake!,
+    assessment:a,outcome:conditional?"Bid with conditions":"Bid"});
+  assert.ok("history" in result);
+}
+
+// W1.3 uses only this suite's disposable cluster, with no hosted migration.
+test("W1.3 isolated queue", async t => {
+  const { jobs, workOnce } = await import("../../lib/pursuit/jobs");
+  const { fork } = await import("node:child_process");
+  await admin.query(readFileSync("scripts/local-jobs.sql","utf8"));
+  await admin.query(readFileSync("scripts/local-intake.sql","utf8"));
+  await admin.query(readFileSync("scripts/local-evidence.sql","utf8"));
+  await admin.query(readFileSync("scripts/local-qualification.sql","utf8"));
+  const setup = async () => {
+    const store = storeFor(pool,alice), id = randomUUID();
+    await store.savePursuit({...fixture,id});
+    await qualifyFixture(store,id);
+    const version = (await store.current(id)).version, cmd = randomUUID();
+    const queue = jobs(store,id);
+    const run = await queue.start(cmd,version);
+    assert.equal(await queue.start(cmd,version),run);
+    return {store,id,queue,run};
+  };
+  async function child(id:string,run:string,mode:string) {
+    const worker = fork("tests/postgres/job-child.ts",[], {
+      execArgv:["--import","tsx"],stdio:["ignore","ignore","inherit","ipc"],
+    });
+    const exit = once(worker,"exit");
+    const message = once(worker,"message");
+    worker.send({id,run,mode,owner:alice,port:config.port,password:appConfig.password});
+    const timer = setTimeout(() => worker.kill(),30000);
+    try {
+      const [result] = await Promise.race([message,exit.then(() => {throw Error("Worker exited early");})]);
+      if (mode !== "run") worker.kill();
+      const [code] = await exit;
+      if (mode === "run") assert.equal(code,0);
+      return result;
+    } finally {
+      clearTimeout(timer);
+      if (worker.exitCode === null && !worker.killed) worker.kill();
+    }
+  }
+  const expire = (id:string) => admin.query(
+    "update pursuit.jobs set expires=clock_timestamp()-interval '1 second' where pursuit_id=$1",[id]);
+
+  await t.test("process killed before dispatch, fenced takeover, checkpoint and restart", async () => {
+    const {store,id,queue,run} = await setup();
+    await assert.rejects(jobs(storeFor(pool,bob),id).status(run));
+    const dead = await child(id,run,"leased");
+    assert.equal((await jobs(storeFor(pool,alice),id).currentRun()).run,run);
+    assert.equal(await queue.claim(run),null);
+    await expire(id);
+    assert.equal(await child(id,run,"run"),"review");
+    assert.equal(await queue.dispatch(dead),null);
+    const status = await queue.status(run);
+    assert.equal(status.saved,3);
+    assert.equal(status.attempts.length,3);
+    assert.equal(await queue.claim(run),null);
+    await assert.rejects(queue.approve(run,"stale",randomUUID()));
+    const decision = randomUUID();
+    assert.ok(await queue.approve(run,status.version,decision));
+    assert.ok(await queue.approve(run,status.version,decision));
+    await assert.rejects(queue.approve(run,"different",decision));
+    assert.equal((await queue.status(run)).events.filter(e=>e.event==="approved").length,1);
+    await assert.rejects(queue.approve(run,status.version,randomUUID()));
+    assert.equal(await child(id,run,"run"),"completed");
+    assert.equal((await store.current(id)).results.runDone,true);
+    const final = await queue.status(run);
+    assert.equal(final.attempts.length,5);
+    assert.equal(final.events.filter(e=>e.event==="committed").length,5);
+    assert.equal((await store.audit(id)).filter(e=>e.action==="section.generated").length,5);
+  });
+
+  await t.test("process loss after dispatch requires reconciliation, no blind retry",async () => {
+    const {id,queue,run} = await setup();
+    const dead = await child(id,run,"sent");
+    await expire(id);
+    assert.equal(await queue.claim(run),null);
+    assert.equal((await queue.status(run)).state,"uncertain");
+    await assert.rejects(queue.start(randomUUID(),(await queue.currentRun()).version),/Resolve/);
+    assert.equal((await queue.status(run)).unknown,1);
+    await assert.rejects(queue.reconcile(run,dead.token,1,true));
+    await queue.reconcile(run,dead.token,0,true);
+    await assert.rejects(queue.reconcile(run,dead.token,0,true));
+    const next = await queue.claim(run);
+    assert.ok(next && next.token !== dead.token);
+    await queue.finish(dead,{result:{late:true}});
+    assert.equal((await queue.status(run)).saved,0);
+    assert.equal((await queue.status(run)).unknown,0);
+  });
+
+  await t.test("lost and duplicate notifications cannot authorize a different stage or retry",async () => {
+    const {queue,run,id,store}=await setup();
+    const first=(await queue.nextDelivery(run))!;
+    assert.deepEqual(first,{run,stage:0,attempt:1});
+    const recovered=jobs(store,id);
+    assert.deepEqual(await recovered.nextDelivery(run),first);
+    let calls=0;
+    const generate=async () => {
+      calls++;
+      return {result:{ok:true},stats:stageStats("fixture/model",Date.now(),[])};
+    };
+    await assert.rejects(workOnce(queue,Object.assign({model:"override"},first),generate));
+    const delivered=await Promise.all([workOnce(queue,first,generate),workOnce(recovered,first,generate)]);
+    assert.equal(delivered.filter(Boolean).length,1);
+    assert.equal(await workOnce(queue,first,generate),false);
+    const second=(await recovered.nextDelivery(run))!;
+    assert.deepEqual(second,{run,stage:1,attempt:1});
+    await workOnce(queue,second,async ()=>{throw {statusCode:429};});
+    assert.equal(await queue.nextDelivery(run),null);
+    await admin.query("update pursuit.jobs set ready=clock_timestamp() where pursuit_id=$1",[id]);
+    assert.equal(await workOnce(queue,second,generate),false);
+    const retry=(await queue.nextDelivery(run))!;
+    assert.deepEqual(retry,{run,stage:1,attempt:2});
+    await workOnce(queue,retry,generate);
+    await workOnce(queue,run,generate);
+    assert.equal(await queue.nextDelivery(run),null);
+    assert.equal((await queue.status(run)).state,"review");
+    assert.equal(calls,3);
+  });
+
+  await t.test("two contenders, duplicate delivery and pinned stage routing",async () => {
+    const previous = process.env.PURSUIT_MODEL_UNDERSTAND;
+    try {
+      process.env.PURSUIT_MODEL_UNDERSTAND="fixture/first";
+      const {queue,run} = await setup();
+      process.env.PURSUIT_MODEL_UNDERSTAND="fixture/later";
+      const claims = (await Promise.all([queue.claim(run),queue.claim(run)])).filter(x=>x!==null);
+      assert.equal(claims.length,1);
+      const lease=claims[0];
+      assert.equal((await queue.dispatch(lease))?.model,"fixture/first");
+      assert.equal(await queue.dispatch(lease),null);
+      await Promise.all([queue.finish(lease,{result:{first:true}}),queue.finish(lease,{result:{second:true}})]);
+      assert.equal((await queue.status(run)).saved,1);
+      assert.equal((await queue.status(run)).attempts.length,1);
+    } finally {
+      if (previous === undefined) delete process.env.PURSUIT_MODEL_UNDERSTAND;
+      else process.env.PURSUIT_MODEL_UNDERSTAND=previous;
+    }
+  });
+
+  await t.test("bounded throttle backoff, no retries on authentication or billing errors",async () => {
+    for(const statusCode of [429,401,402,403,400]) {
+      const {id,queue,run} = await setup();
+      const reject = async () => {throw {statusCode};};
+      const max = statusCode===429 ? 3 : 1;
+      for(let i=0;i<max;i++) {
+        assert.ok(await workOnce(queue,run,reject));
+        assert.equal(await queue.claim(run),null);
+        await admin.query("update pursuit.jobs set ready=clock_timestamp() where pursuit_id=$1",[id]);
+      }
+      const s=await queue.status(run);
+      assert.equal(s.attempts.length,max);
+      assert.equal(s.state,"failed");
+      assert.equal(s.unknown,max);
+    }
+  });
+
+  await t.test("timeout, cancel, concurrent independent runs and late completion",async () => {
+    const a=await setup(), b=await setup();
+    const slow = async () => {
+      await new Promise(resolve=>setTimeout(resolve,120));
+      return {result:{late:true},stats:undefined};
+    };
+    await Promise.all([workOnce(a.queue,a.run,slow,20),workOnce(b.queue,b.run,async () => {
+      await b.queue.cancel(b.run);
+      return slow();
+    },1000,10)]);
+    await new Promise(resolve=>setTimeout(resolve,200));
+    for(const {queue,run,store,id} of [a,b]) {
+      const s=await queue.status(run);
+      assert.equal(s.state,run===a.run?"uncertain":"canceled");
+      assert.equal(s.unknown,1);
+      assert.equal(s.events.filter(e=>e.event==="returned").length,1);
+      assert.equal((await store.current(id)).results.runDone,false);
+      assert.equal(s.saved,0);
+      await queue.reconcile(run,s.attempts[0].token,0.03);
+      assert.equal((await queue.status(run)).unknown,0);
+      assert.equal((await queue.status(run)).billed,0.03);
+      assert.equal(await queue.claim(run),null);
+    }
+  });
+
+  await t.test("reset or pilot revocation during work prevents stale writes",async () => {
+    const {queue,run,store,id}=await setup();
+    const lease=(await queue.claim(run))!;
+    await queue.dispatch(lease);
+    await store.beginRun(id,"reset");
+    await queue.finish(lease,{result:{late:true}});
+    assert.equal((await queue.status(run)).state,"superseded");
+    const second=await setup();
+    const live=(await second.queue.claim(second.run))!;
+    await second.queue.dispatch(live);
+    try {
+      await admin.query("update pursuit.pilots set active=false where subject=$1",[alice]);
+      await assert.rejects(second.queue.finish(live,{result:{late:true}}));
+    } finally {
+      await admin.query("update pursuit.pilots set active=true where subject=$1",[alice]);
+    }
+    assert.equal((await second.queue.status(second.run)).saved,0);
+  });
+
+  await t.test("local controls deny hosted targets, wrong owners and model overrides",async () => {
+    const {localJobsEnabled} = await import("../../lib/pursuit/local-queue");
+    const route = await import("../../app/api/pursuit/[id]/jobs/route");
+    const store = storeFor(pool,alice), id = randomUUID();
+    await store.savePursuit({...fixture,id,opportunityName:"Synthetic Sonora"});
+    const prev = acting;
+    const params = Promise.resolve({id});
+    const get = () => route.GET(new Request("http://localhost"),{params});
+    const post = (body:object) => route.POST(new Request("http://localhost",{method:"POST",
+      headers:{"content-type":"application/json"},body:JSON.stringify(body)}),{params});
+    try {
+      acting=alice;
+      assert.equal((await get()).status,404);
+      process.env.PURSUIT_LOCAL_JOBS="fixture";
+      process.env.VERCEL_ENV="preview";
+      assert.throws(localJobsEnabled);
+      delete process.env.VERCEL_ENV;
+      acting=bob;
+      assert.equal((await get()).status,404);
+      acting=alice;
+      const initial = await (await get()).json();
+      assert.equal(initial.state,"idle");
+      const cmd={kind:"start",command:randomUUID(),version:initial.version};
+      assert.equal((await post({...cmd,model:"override"})).status,404);
+      assert.equal((await post(cmd)).status,404);
+      await qualifyFixture(storeFor(pool,alice),id);
+      const started=await (await post(cmd)).json();
+      assert.equal(started.state,"queued");
+      assert.equal((await (await post(cmd)).json()).run,started.run);
+      if (process.env.PURSUIT_REPLAY_TEST) {
+        const worker=fork("scripts/local-worker.ts",[id,process.env.PURSUIT_REPLAY_TEST],{
+          execArgv:["--import","tsx"],env:{...process.env,PURSUIT_LOCAL_OWNER:alice}});
+        const exit=once(worker,"exit");
+        try {
+          for(let i=0;i<60;i++){
+            if((await (await get()).json()).state==="review" || worker.exitCode!==null) break;
+            await new Promise(resolve=>setTimeout(resolve,200));
+          }
+          const review=await (await get()).json();
+          assert.equal(review.state,"review");
+          assert.equal((await post({kind:"approve",run:started.run,version:review.version,command:randomUUID()})).status,200);
+          for(let i=0;i<60;i++){
+            if((await (await get()).json()).state==="completed" || worker.exitCode!==null) break;
+            await new Promise(resolve=>setTimeout(resolve,200));
+          }
+          const done=await (await get()).json();
+          assert.equal(done.state,"completed");
+          assert.equal(done.saved,5);
+          assert.equal(done.attempts.length,5);
+          started.run=(await (await post({...cmd,version:done.version,command:randomUUID()})).json()).run;
+        } finally {worker.kill();await exit;}
+      }
+      assert.equal((await (await post({kind:"cancel",run:started.run})).json()).state,"canceled");
+    } finally {
+      acting=prev;
+      delete process.env.VERCEL_ENV;
+      delete process.env.PURSUIT_LOCAL_JOBS;
+      await (await import("../../lib/pursuit/runtime")).closeRepository();
+    }
+  });
+});
+
+test("W2.1–W2.3B owner intake, qualification gates, evidence and proposal readiness",async()=>{
+  const route=await import("../../app/api/pursuit/[id]/intake/route");
+  const store=storeFor(pool,alice),id=randomUUID(),prev=acting;
+  await store.savePursuit({...fixture,id});
+  const params=Promise.resolve({id});
+  const get=()=>route.GET(new Request("http://localhost"),{params});
+  try{
+    acting=alice;
+    assert.equal((await get()).status,404);
+    process.env.PURSUIT_LOCAL_JOBS="fixture";
+    acting=bob;
+    assert.equal((await get()).status,404);
+    acting=alice;
+    assert.equal((await (await get()).json()).version,0);
+    if(process.env.PURSUIT_TEST_INTAKE_UI){
+      const {intakeBrowser}=await import("./intake-browser.mjs");
+      await intakeBrowser((req:Request)=>route.GET(req,{params}),id);
+      const state=await (await get()).json();
+      assert.equal(state.version,3);
+      const {id:key,revision,needsReview,...entry}=state.rows[0];
+      assert.equal(key,"R1");
+      assert.equal(revision,2);
+      assert.equal(needsReview,true);
+      const save=(version:number,change:object)=>route.POST(new Request("http://localhost",{
+        method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({version,change})
+      }),{params});
+      assert.equal((await save(3,{...entry,quote:"unsupported"})).status,422);
+      const replies=await Promise.all([save(3,entry),save(3,entry)]);
+      assert.deepEqual(replies.map(r=>r.status).sort(),[200,409]);
+      assert.equal((await (await get()).json()).rows[0].needsReview,false);
+      acting=bob;
+      assert.equal((await save(4,entry)).status,404);
+      acting=alice;
+      const {jobs,workOnce}=await import("../../lib/pursuit/jobs");
+      const {stageInput}=await import("../../lib/intake/review");
+      const queue=jobs(store,id);
+      const start=async()=>queue.start(randomUUID(),(await store.current(id)).version);
+      await assert.rejects(start(),/qualification|approval/);
+      const approval={type:"approve",checked:state.files.map((f:{digest:string})=>f.digest)};
+      assert.equal((await save(4,{...approval,checked:[]})).status,422);
+      assert.equal((await save(4,approval)).status,200);
+      const guide=await import("../../app/api/pursuit/[id]/guide/route");
+      const openGuide=()=>guide.GET(new Request("http://localhost"),{params});
+      const facts=async()=>{const r=await openGuide();assert.equal(r.status,200);return r.json();};
+      assert.equal((await facts()).approved,true);
+      await qualifyFixture(store,id,true);
+      assert.equal((await facts()).condition.lead,"Delivery lead");
+      acting=bob;
+      assert.equal((await openGuide()).status,404);
+      acting=alice;
+      const evidence=await import("../../app/api/pursuit/[id]/evidence/route");
+      const list=(query="")=>evidence.GET(new Request("http://localhost/"+query),{params});
+      const matches=await (await list()).json();
+      const source=matches.needs[0].hits[0].source;
+      const open="?register=5&requirement=R1&source="+encodeURIComponent(source);
+      const decide=(sequence:number,action:string)=>evidence.POST(new Request("http://localhost",{
+        method:"POST",headers:{"content-type":"application/json"},
+        body:JSON.stringify({sequence,register:5,requirement:"R1",source,action,reason:"Synthetic review"})}),{params});
+      assert.match((await (await list(open)).json()).text,/scoring rubrics/);
+      acting=bob;
+      assert.equal((await list()).status,404);
+      assert.equal((await list(open)).status,404);
+      assert.equal((await decide(0,"select")).status,404);
+      acting=alice;
+      assert.equal((await decide(0,"select")).status,200);
+      assert.equal((await decide(0,"reject")).status,409);
+      const saved=(await (await list()).json()).needs[0].decisions[0];
+      assert.equal((await facts()).decision,"Bid with conditions");
+      assert.equal(saved.verifier,alice);
+      assert.equal(saved.action,"select");
+      assert.equal((await decide(1,"withdraw")).status,200);
+      assert.equal((await list(open)).status,404);
+      const removed=await (await list()).json();
+      assert.equal(removed.needs[0].decisions[0].action,"unavailable");
+      assert.ok((await facts()).proof.some((x:string)=>x.startsWith("R1")));
+      assert.doesNotMatch(JSON.stringify(removed),/Copper Field|Synthetic review|scoring rubrics/);
+      assert.equal((await decide(2,"select")).status,409);
+      const recorded=await admin.query("select coverage from pursuit.fixture_choices where pursuit_id=$1 order by sequence",[id]);
+      assert.deepEqual(recorded.rows.map(r=>r.coverage.rows[0].empty),[false,true]);
+      assert.doesNotMatch(JSON.stringify(recorded.rows),/Copper Field|Synthetic review|scoring rubrics/);
+      const run=await start();
+      const inputs=new Map<string,string>();
+      const generate:Parameters<typeof workOnce>[2]=async (_p,stage,_prior,_signal,model,reviewed)=>{
+        assert.equal(reviewed?.version,5);
+        inputs.set(stage,stageInput(reviewed!,stage));
+        return {result:stage==="create"?{draftSections:{executiveSummary:"Updated scoring applies.",
+          ourUnderstanding:"Read the terms.",proposedApproach:"Document changes."},whyAberdeen:"Synthetic"}:{stage},
+          stats:stageStats(model!,Date.now(),[])};
+      };
+      for(let i=0;i<3;i++) assert.ok(await workOnce(queue,run,generate));
+      const checkpoint=await queue.status(run);
+      assert.equal(checkpoint.state,"review");
+      assert.equal((await facts()).state,"review");
+      await assert.rejects(queue.approve(run,checkpoint.version,randomUUID()),/qualification/);
+      await qualifyFixture(store,id);
+      await queue.approve(run,checkpoint.version,randomUUID());
+      for(let i=0;i<2;i++) assert.ok(await workOnce(queue,run,generate));
+      assert.equal((await queue.status(run)).state,"completed");
+      for(const stage of ["strategize","create"]){
+        assert.match(inputs.get(stage)!,/2 Updated scoring/);
+        assert.doesNotMatch(inputs.get(stage)!,/8\(a\) Lower score/);
+      }
+      const trace=await import("../../app/api/pursuit/[id]/trace/route");
+      const read=()=>trace.GET(new Request("http://localhost"),{params});
+      const view=await (await read()).json();
+      assert.equal((await facts()).strategyValid,true);
+      assert.equal((await facts()).complete,true);
+      assert.ok((await facts()).trace.length);
+      const postTrace=()=>trace.POST(new Request("http://localhost",{method:"POST",headers:{"content-type":"application/json"},
+        body:JSON.stringify({version:view.version,register:view.register,sequence:0,row:"R1",
+          passage:"executiveSummary/0",reason:"Reviewed scoring"})}),{params});
+      assert.deepEqual(view.links[0].suggested,["executiveSummary/0"]);
+      acting=bob;
+      assert.equal((await read()).status,404);
+      assert.equal((await postTrace()).status,404);
+      acting=alice;
+      assert.equal((await postTrace()).status,200);
+      assert.equal((await postTrace()).status,409);
+      assert.equal((await facts()).trace.some((x:string)=>x.startsWith("R1 ")),false);
+      assert.equal((await (await read()).json()).links[0].decision.reason,"Reviewed scoring");
+      const next=await start();
+      assert.equal((await read()).status,409);
+      const lease=(await queue.claim(next))!;
+      await queue.dispatch(lease);
+      assert.equal((await save(5,{...entry,workstream:"Changed"})).status,200);
+      assert.equal((await facts()).stale,true);
+      assert.equal((await facts()).current,false);
+      assert.equal((await list()).status,409);
+      await queue.finish(lease,{result:{late:true}});
+      assert.equal((await queue.status(next)).state,"superseded");
+      assert.equal((await queue.status(next)).saved,0);
+      await assert.rejects(start(),/qualification|approval/);
+    }
+  }finally{
+    acting=prev;
+    delete process.env.PURSUIT_LOCAL_JOBS;
+    await (await import("../../lib/pursuit/runtime")).closeRepository();
+  }
+});
+
+test("Wave 2 acceptance · Alder Lane retail controls, from decision to internal review",async()=>{
+  const intake=await import("../../app/api/pursuit/[id]/intake/route");
+  const guide=await import("../../app/api/pursuit/[id]/guide/route");
+  const evidence=await import("../../app/api/pursuit/[id]/evidence/route");
+  const trace=await import("../../app/api/pursuit/[id]/trace/route");
+  const {guidance}=await import("../../lib/qualification/guide");
+  const {checkIntake}=await import("../../lib/intake/review");
+  const {jobs,workOnce}=await import("../../lib/pursuit/jobs");
+  const id=randomUUID(),previous=acting,store=storeFor(pool,alice),ctx={params:Promise.resolve({id})};
+  const quote="1. The supplier must deliver a retail controls report across 12 stores within 5 business days.";
+  const path="http://localhost";
+  const request=(body?:object)=>new Request(path,body?{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)}:{});
+  async function ok(response:Promise<Response>){
+    const r=await response,body=await r.json();assert.equal(r.status,200,JSON.stringify(body.error));return body;
+  }
+  const read=async()=>guidance(await ok(guide.GET(request(),ctx)),"2027-01-01");
+  const write=(version:number,change:object)=>ok(intake.POST(request({version,change}),ctx));
+  try{
+    acting=alice;process.env.PURSUIT_LOCAL_JOBS="fixture";
+    await store.savePursuit({...fixture,id,opportunityName:"Alder Lane retail controls",rfp:{...fixture.rfp,
+      fullText:quote,charCount:quote.length,sections:{...fixture.rfp.sections,requirements:quote}}});
+    assert.equal((await read()).actions[0].to,"Qualification");
+    await qualifyFixture(store,id,true);
+    assert.equal((await read()).actions[0].timing,"Overdue");
+    const body=new FormData();
+    body.set("version","0");body.set("files",new File([quote],"Alder.txt",{type:"text/plain"}));
+    body.set("metadata",JSON.stringify([{kind:"RFP",priority:1,edition:"1",restrictions:"Synthetic only"}]));
+    const register=await ok(intake.POST(new Request(path,{method:"POST",headers:{"x-intake":"local"},body}),ctx));
+    const {key,...suggestion}=checkIntake(register).pending[0];
+    assert.ok(key);
+    assert.equal(suggestion.mandatory,"Yes");
+    const initial={...suggestion,type:"entry",category:"Contractual deliverable",target:"",workstream:"Controls",
+      owner:"Delivery lead",deadline:"5 business days",format:"Report",word:"Approach",slide:"Delivery",evidence:"",
+      coverage:"Gap",depends:[],reason:"Reviewed original wording"};
+    await assert.rejects(write(1,{...initial,coverage:"Covered"}),/supporting evidence/);
+    await write(1,initial);
+    await write(2,{type:"approve",checked:[register.files[0].digest]});
+    const queue=jobs(store,id);
+    const start=async()=>queue.start(randomUUID(),(await store.current(id)).version);
+    await assert.rejects(start(),/qualification/);
+    await qualifyFixture(store,id,true);
+    const matches=await ok(evidence.GET(request(),ctx));
+    const direct=matches.needs[0].hits.find((h:{kind:string})=>h.kind==="direct");
+    assert.ok(direct);
+    const source=await ok(evidence.GET(new Request(path+"?register=3&requirement=R1&source="+encodeURIComponent(direct.source)),ctx));
+    const choice={sequence:0,register:3,requirement:"R1",source:direct.source,action:"link",fingerprint:source.fingerprint,reason:"Same scale and timing"};
+    const post=(data:object)=>evidence.POST(request(data),ctx);
+    assert.equal((await post({...choice,fingerprint:"0".repeat(64)})).status,409);
+    assert.equal((await post({...choice,register:2})).status,409);
+    acting=bob;assert.equal((await post(choice)).status,404);acting=alice;
+    const before=await store.qualification(id);
+    if(process.env.PURSUIT_TEST_INTAKE_UI){
+      const {intakeBrowser}=await import("./intake-browser.mjs");
+      await intakeBrowser((req:Request)=>(req.url.includes("/evidence")?evidence:intake).GET(req,ctx),id,true);
+    }else await ok(post(choice));
+    assert.equal((await post(choice)).status,409);
+    const linked=await ok(intake.GET(request(),ctx));
+    assert.deepEqual(linked.links.R1,[direct.source]);
+    assert.equal(linked.approved,3);
+    assert.equal(linked.rows[0].coverage,"Gap");
+    assert.deepEqual(await store.qualification(id),before);
+    assert.ok(!(await read()).actions.some(a=>a.to==="Evidence" || a.to==="Requirements"));
+    const run=await start();
+    const proposal="We will deliver a retail controls report across 12 stores within 5 business days.";
+    const outputs={understand:{scope:quote,clientDescriptor:"Alder Lane",objectives:["Deliver controls reports"],
+      painPoints:["Reporting delays"],risksAndConstraints:["Report due in 5 business days"],requirements:[
+        {id:"R1",requirement:quote,responseAction:"Deliverable if Awarded",mandatory:true}]},strategize:{winThemes:[{title:"Timely reporting"}]},
+      match:{matches:[],gaps:["Verify credentials before use"]},design:{approach:proposal,workstreams:[{name:"Controls",objective:proposal,keyActivities:["Check store records"]}]},
+      create:{draftSections:{executiveSummary:"Alder Lane retail controls",ourUnderstanding:"Reporting across 12 stores",
+        proposedApproach:proposal},whyAberdeen:"Credentials require review."}};
+    const generate:Parameters<typeof workOnce>[2]=async(_p,stage,_prior,_signal,model,reviewed)=>{
+      assert.equal(reviewed?.requirements[0].quote,quote);
+      return {result:outputs[stage],stats:stageStats(model!,Date.now(),[])};
+    };
+    for(let i=0;i<3;i++)assert.ok(await workOnce(queue,run,generate));
+    const checkpoint=await queue.status(run);
+    await assert.rejects(queue.approve(run,checkpoint.version,randomUUID()),/qualification/);
+    await qualifyFixture(store,id);
+    assert.equal((await read()).strategy,"Awaiting owner approval");
+    assert.ok(await queue.approve(run,checkpoint.version,randomUUID()));
+    for(let i=0;i<2;i++)assert.ok(await workOnce(queue,run,generate));
+    assert.equal((await read()).proposal,"Review gaps");
+    const view=await ok(trace.GET(request(),ctx));
+    assert.ok(view.links[0].suggested.includes("proposedApproach/0"));
+    await ok(trace.POST(request({register:3,version:view.version,sequence:0,row:"R1",passage:"proposedApproach/0",
+      reason:"Deliverable, scale and timing match"}),ctx));
+    assert.equal((await read()).proposal,"Ready for internal review");
+    const snapshot=await store.current(id);
+    const draft=await store.draft(id,snapshot.version,"internal");
+    const {buildProposal}=await import("../../lib/export/docx");
+    const {buildDeck}=await import("../../lib/export/pptx");
+    const {default:Zip}=await import("jszip");
+    for(const build of [buildProposal,buildDeck]){
+      const zip=await Zip.loadAsync(await build(draft as Parameters<typeof buildProposal>[0]));
+      const xml=(await Promise.all(zip.file(/^(word\/document|ppt\/slides\/slide\d+)\.xml$/).map(f=>f.async("string")))).join(" ");
+      assert.match(xml,/12 stores within 5 business days/);
+      assert.doesNotMatch(xml,/Willow Quay|SYN-01/);
+    }
+    await ok(post({...choice,sequence:1,action:"select"}));
+    assert.equal((await read()).proposal,"Review gaps");
+    await ok(post({...choice,sequence:2}));
+    assert.equal((await read()).proposal,"Ready for internal review");
+    assert.equal((await store.current(id)).version,snapshot.version);
+    await ok(post({...choice,sequence:3,action:"withdraw",reason:"Source expired"}));
+    assert.deepEqual((await ok(intake.GET(request(),ctx))).links,{});
+    assert.equal((await post({...choice,sequence:4})).status,409);
+    const changed=await read();
+    assert.equal(changed.proposal,"Review gaps");assert.equal(changed.actions[0].to,"Evidence");
+  }finally{
+    acting=previous;delete process.env.PURSUIT_LOCAL_JOBS;
+    await (await import("../../lib/pursuit/runtime")).closeRepository();
+  }
+});
+
+test("W2.3A qualification decisions persist, conflict safely and follow current roles",async t=>{
+  const route=await import("../../app/api/pursuit/[id]/qualification/route");
+  const {example}=await import("../../prototypes/w23a/qualification");
+  const {jobs}=await import("../../lib/pursuit/jobs");
+  const {closeRepository}=await import("../../lib/pursuit/runtime");
+  const id=randomUUID(),previous=acting,params=Promise.resolve({id});
+  const owner=()=>storeFor(pool,alice);
+  await owner().savePursuit({...fixture,id});
+  await owner().manage(id,{kind:"contributor",target:writer});
+  await owner().manage(id,{kind:"reviewer",target:reader});
+  const read=()=>route.GET(new Request("http://localhost"),{params});
+  const get=async()=>{const r=await read();assert.equal(r.status,200);return r.json();};
+  const post=(body:object)=>route.POST(new Request("http://localhost",{method:"POST",
+    headers:{"content-type":"application/json"},body:JSON.stringify(body)}),{params});
+  try{
+    acting=alice;
+    assert.equal((await read()).status,404);
+    process.env.PURSUIT_LOCAL_JOBS="fixture";
+    const {input,intake}=await get();
+    const first={command:randomUUID(),base:0,input,intake,outcome:"Bid with conditions" as const,
+      assessment:{...example(),reason:"Pending buyer confirmation"}};
+    await t.test("server validation and exact retry",async()=>{
+      assert.equal((await post({...first,outcome:"Bid"})).status,422);
+      assert.equal((await post({...first,actor:bob})).status,404);
+      assert.equal((await post(first)).status,200);
+      assert.equal((await post(first)).status,200);
+      assert.equal((await post({...first,outcome:"No-bid"})).status,409);
+      const state=await get();
+      assert.equal(state.history.length,1);
+      assert.equal(state.history[0].actor,alice);
+      assert.equal(state.history[0].evaluation.recommendation,first.outcome);
+    });
+    await t.test("members read only, unrelated administrator denied",async()=>{
+      for(const who of [writer,reader]){
+        acting=who;
+        assert.equal((await get()).history.length,1);
+        assert.equal((await post(first)).status,404);
+      }
+      acting=bob;
+      assert.equal((await read()).status,404);
+      assert.equal((await post(first)).status,404);
+      acting=alice;
+    });
+    const next={...first,command:randomUUID(),base:1,outcome:"No-bid" as const,
+      assessment:{...first.assessment,reason:"Delivery team unavailable"}};
+    await t.test("one concurrent revision wins and no-bid stops queued work",async()=>{
+      const queue=jobs(owner(),id);
+      const run=await queue.start(randomUUID(),(await owner().current(id)).version);
+      const results=await Promise.all([post(next),post({...next,command:randomUUID()})]);
+      assert.deepEqual(results.map(r=>r.status).sort(),[200,409]);
+      assert.equal((await queue.status(run)).state,"canceled");
+      await assert.rejects(queue.start(randomUUID(),(await owner().current(id)).version),/qualification/);
+    });
+    await t.test("physical restart retains actor, version history and append-only permissions",async()=>{
+      await closeRepository();
+      await Promise.all([pool.end(),admin.end()]);
+      stop();start();
+      admin=new Pool(config);pool=new Pool(appConfig);
+      const state=await get();
+      assert.deepEqual(state.history.map((r:{revision:number})=>r.revision),[2,1]);
+      assert.equal(state.history[1].assessment.reason,first.assessment.reason);
+      await assert.rejects(pool.query("delete from pursuit.qualification_decisions where pursuit_id=$1",[id]),/permission denied/);
+      await assert.rejects(pool.query("update pursuit.qualification_decisions set revision=3 where pursuit_id=$1",[id]),/permission denied/);
+    });
+    const restore={...first,base:2,command:randomUUID()};
+    await t.test("queued former owner loses write authority and new owner restores as a revision",async()=>{
+      const lock=await admin.connect();
+      try{
+        await lock.query("begin");
+        await lock.query("select pg_advisory_xact_lock(hashtextextended($1::uuid::text,0))",[id]);
+        const queued=post(restore);
+        for(let i=0;i<100;i++){
+          if((await admin.query("select from pg_locks where locktype='advisory' and not granted")).rowCount) break;
+          await new Promise(r=>setTimeout(r,10));
+        }
+        assert.ok((await admin.query("select from pg_locks where locktype='advisory' and not granted")).rowCount);
+        await lock.query("select set_config('pursuit.subject',$1,true)",[alice]);
+        await lock.query("select pursuit.manage($1,'transfer',$2,null,null)",[id,reader]);
+        await lock.query("commit");
+        assert.equal((await queued).status,404);
+      }finally{await lock.query("rollback");lock.release();}
+      acting=reader;
+      assert.equal((await post(restore)).status,200);
+      const current=await get();
+      assert.equal(current.history[0].actor,reader);
+      assert.equal(current.history.length,3);
+      await storeFor(pool,reader).manage(id,{kind:"remove",target:writer});
+      acting=writer;
+      assert.equal((await read()).status,404);
+      acting=reader;
+    });
+    if(process.env.PURSUIT_TEST_INTAKE_UI)await t.test("guided browser opens qualification, records, rebases and restores with read-only reviewer history",async()=>{
+      const other=randomUUID();
+      await owner().savePursuit({...fixture,id:other});
+      await owner().manage(other,{kind:"reviewer",target:reader});
+      acting=alice;
+      const {exerciseQualification}=await import("./qualification-browser.mjs");
+      const guide=await import("../../app/api/pursuit/[id]/guide/route");
+      await exerciseQualification(other,(req:Request)=>(req.url.endsWith("/guide")?guide:route).GET(req,{params:Promise.resolve({id:other})}),()=>{acting=reader;});
+    });
+    await t.test("intake revision makes an earlier decision stale for all members",async()=>{
+      acting=reader;
+      await admin.query("insert into pursuit.intake_changes(pursuit_id,version,actor,payload) values($1,1,$2,'{}')",[id,reader]);
+      assert.equal((await get()).stale,true);
+      assert.equal((await post({...restore,command:randomUUID(),base:3})).status,409);
+      acting=alice;
+      assert.equal((await get()).stale,true);
+      acting=reader;
+    });
+  }finally{
+    await closeRepository();acting=previous;delete process.env.PURSUIT_LOCAL_JOBS;
+  }
 });

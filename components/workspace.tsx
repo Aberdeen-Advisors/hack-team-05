@@ -1,6 +1,7 @@
 "use client";
 
 import { RevisionHistory } from "./revision-history";
+import { LocalJobs } from "./local-jobs";
 import { RunDetails } from "./run-details";
 import type { StageStats } from "@/lib/engines/metrics";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -86,13 +87,16 @@ type Analysis = { busy: boolean; resume: boolean; message: string; start: () => 
 
 type Access = { role: string; sections: string[] };
 
-export function Workspace({ pursuit, access }: { pursuit: PursuitRecord; access?: Access }) {
+export function Workspace({ pursuit, access, localJobs, section }: { pursuit: PursuitRecord; access?: Access; localJobs?: boolean; section?:EngineName }) {
+  if (localJobs && access?.role === "owner") return <LocalJobs id={pursuit.id}>
+    {(version, locked) => <WorkspaceInner section={section} key={version} pursuit={pursuit} access={access} locked={locked} />}
+  </LocalJobs>;
   return (
-    <WorkspaceInner pursuit={pursuit} access={access} />
+    <WorkspaceInner section={section} pursuit={pursuit} access={access} />
   );
 }
 
-function WorkspaceInner({ pursuit, access }: { pursuit: PursuitRecord; access?: Access }) {
+function WorkspaceInner({ pursuit, access, locked, section }: { pursuit: PursuitRecord; access?: Access; locked?: boolean; section?:EngineName }) {
   const [state, setState] = useState<RunState>(INITIAL);
   const [activeTab, setActiveTab] = useState<EngineName>("understand");
   const [revisions, setRevisions] = useState<Partial<Record<EngineName, number>>>({});
@@ -309,11 +313,12 @@ function WorkspaceInner({ pursuit, access }: { pursuit: PursuitRecord; access?: 
         access={access}
         state={state}
         streamedResults={streamedResults}
-        activeTab={activeTab}
+        activeTab={section??activeTab}
         setActiveTab={setActiveTab}
         runDone={runDone}
         runError={runError}
-        analysis={access?.role === "owner" && checkpoint ? { busy, message, resume, start: analyze } : undefined}
+        locked={locked}
+        analysis={locked === undefined && access?.role === "owner" && checkpoint ? { busy, message, resume, start: analyze } : undefined}
         exporting={exporting}
         setExporting={setExporting}
       />
@@ -322,6 +327,7 @@ function WorkspaceInner({ pursuit, access }: { pursuit: PursuitRecord; access?: 
 }
 
 function WorkspaceBody({
+  locked,
   access,
   pursuit,
   state,
@@ -342,6 +348,7 @@ function WorkspaceBody({
   setActiveTab: (t: EngineName) => void;
   runDone: boolean;
   runError: string | null;
+  locked?: boolean;
   analysis?: Analysis;
   exporting: null | "pptx" | "docx";
   setExporting: (v: null | "pptx" | "docx") => void;
@@ -372,9 +379,9 @@ function WorkspaceBody({
   const [maskBuyer, setMaskBuyer] = useState(false);
   const [aliases, setAliases] = useState("");
   const canMask = pursuit.clientName?.trim() || aliases.split(",").some(s => s.trim());
-  const canEdit = !analysis?.busy && (!access || access.role === "owner" ||
+  const canEdit = !locked && !analysis?.busy && (!access || access.role === "owner" ||
     (access.role === "contributor" && access.sections.includes(activeTab)));
-  const canExport = !analysis?.busy && (!maskBuyer || canMask) &&
+  const canExport = !locked && !analysis?.busy && (!maskBuyer || canMask) &&
     (!access || (saveState !== "error" && saveState !== "saving")) &&
     access?.role !== "reviewer" && runDone && effectiveResults.understand && effectiveResults.create;
 

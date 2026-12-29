@@ -1,3 +1,4 @@
+import {reconcileRisks} from "../engines/consequences";
 import { constraintReview } from "./requirements";
 import type {
   OpportunityBrief, ProposalDraft, WinStrategy, EvidenceMap, SolutionBlueprint,
@@ -102,6 +103,7 @@ export function prepareExport(input: Results): Results {
     example.outcome = review(example.outcome);
   }
   if (understand) {
+    understand.risksAndConstraints = reconcileRisks(understand);
     understand.scope = review(understand.scope);
     understand.objectives = understand.objectives?.map(review);
     understand.painPoints = understand.painPoints?.map(review);
